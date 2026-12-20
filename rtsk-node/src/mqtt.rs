@@ -1,0 +1,665 @@
+//! MQTT listeners, bounded authentication and transport state.
+pub mod ws;
+use argon2::password_hash::phc::PasswordHash;
+use argon2::{Argon2, PasswordHasher, PasswordVerifier};
+use rtsk_mqtt::{codec::*, *};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    io::IsTerminal,
+    net::{IpAddr, SocketAddr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{Semaphore, mpsc, oneshot, watch},
+    time::{Instant, timeout},
+};
+pub fn hash_password(password: &[u8]) -> String {
+    Argon2::default()
+        .hash_password(password)
+        .expect("Argon2id with default parameters")
+        .to_string()
+}
+
+/// Check of a hash from the settings: a PHC string of the Argon2id algorithm (A8). A password
+/// is checked against such a hash by [`verify_password`].
+pub fn check_hash(hash: &str) -> Result<(), String> {
+    let h = PasswordHash::new(hash).map_err(|e| format!("not a PHC-format hash: {e}"))?;
+    if h.algorithm.as_str() != "argon2id" {
+        return Err(format!(
+            "algorithm {}, argon2id required; the hash is produced by rtsk passwd",
+            h.algorithm
+        ));
+    }
+    // Argon2 itself checks the parameters (m, t, p) and the salt and hash lengths.
+    if argon2::Params::try_from(&h)
+        .map_err(|e| e.to_string())?
+        .m_cost()
+        > 262144
+        || h.salt.is_none()
+        || h.hash.is_none()
+    {
+        return Err("invalid hash or memory cost over 256 MiB".into());
+    }
+    Ok(())
+}
+
+/// Whether a password matches an Argon2id hash from the settings (A8). The parameters come from the hash.
+/// Expensive — tens of milliseconds and 19 MB of memory at the default parameters —
+/// so the I/O layer calls it in a separate thread, not in the event loop.
+pub fn verify_password(password: &[u8], hash: &str) -> bool {
+    let Ok(h) = PasswordHash::new(hash) else {
+        return false;
+    };
+    if h.algorithm.as_str() != "argon2id" {
+        return false;
+    }
+    Argon2::default().verify_password(password, &h).is_ok()
+}
+
+pub fn passwd() -> Result<(), String> {
+    let p = if std::io::stdin().is_terminal() {
+        let p = rpassword::prompt_password("Password: ").map_err(err)?;
+        if p != rpassword::prompt_password("Repeat password: ").map_err(err)? {
+            return Err("passwords differ".into());
+        }
+        p
+    } else {
+        std::io::stdin()
+            .lines()
+            .next()
+            .ok_or("missing password")?
+            .map_err(err)?
+    };
+    if p.is_empty() {
+        return Err("empty password".into());
+    }
+    println!("{}", hash_password(p.as_bytes()));
+    Ok(())
+}
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub listen: Vec<SocketAddr>,
+    pub ws: Vec<SocketAddr>,
+    pub users: Vec<User>,
+    pub max_connections: usize,
+    pub max_subscriptions: usize,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen: vec!["127.0.0.1:1883".parse().unwrap()],
+            ws: vec![],
+            users: vec![],
+            max_connections: 256,
+            max_subscriptions: 16384,
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct User {
+    pub name: String,
+    pub hash: String,
+    pub publish: Option<Vec<String>>,
+    pub subscribe: Option<Vec<String>>,
+}
+impl Config {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_connections == 0
+            || self.max_connections > Semaphore::MAX_PERMITS
+            || self.max_subscriptions == 0
+        {
+            return Err("invalid MQTT limit".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for u in &self.users {
+            if u.name.is_empty() || !seen.insert(&u.name) {
+                return Err("empty or duplicate MQTT user".into());
+            }
+            check_hash(&u.hash)?;
+            for f in u.publish.iter().chain(&u.subscribe).flatten() {
+                if !valid(f) {
+                    return Err(format!("invalid MQTT pattern {f}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+pub struct Request {
+    pub origin: u64,
+    pub target: Id,
+    pub path: String,
+    pub value: Vec<u8>,
+    pub props: Vec<u8>,
+    pub retain: bool,
+    pub ttl: Option<u32>,
+    pub reply: oneshot::Sender<u8>,
+}
+pub struct Server {
+    pub rx: mpsc::Receiver<Request>,
+    state: Arc<State>,
+    origin: u64,
+}
+impl State {
+    fn count(&self, key: &'static str, n: u64) {
+        *self.counters.lock().unwrap().entry(key).or_default() += n
+    }
+}
+struct State {
+    counters: Mutex<BTreeMap<&'static str, u64>>,
+    limit: Arc<Semaphore>,
+    broker: Mutex<Broker>,
+    tx: mpsc::Sender<Request>,
+    wake: watch::Sender<()>,
+    cfg: Config,
+    auth: Arc<Semaphore>,
+    fail: Mutex<BTreeMap<IpAddr, (Instant, u64)>>,
+    token: AtomicU64,
+    own: Id,
+}
+struct Value(rtsk_core::record::Record);
+impl AsRef<[u8]> for Value {
+    fn as_ref(&self) -> &[u8] {
+        self.0.value()
+    }
+}
+impl Server {
+    pub fn names(&mut self, names: Names) {
+        self.state.broker.lock().unwrap().names = names
+    }
+    pub fn diag(&self, out: &mut BTreeMap<String, u64>) {
+        let mut broker = self.state.broker.lock().unwrap();
+        if broker.tick(now()) {
+            self.state.wake.send_replace(());
+        }
+        out.insert("mqtt.clients".into(), broker.clients() as u64);
+        out.insert("mqtt.sessions".into(), broker.sessions() as u64);
+        out.insert(
+            "mqtt.connections".into(),
+            (self.state.cfg.max_connections - self.state.limit.available_permits()) as u64,
+        );
+        for (key, n) in self.state.counters.lock().unwrap().iter() {
+            out.insert(format!("mqtt.{key}"), *n);
+        }
+    }
+    pub fn origin(&mut self, origin: u64) {
+        self.origin = origin
+    }
+    pub fn store(&mut self, r: &rtsk_core::record::Record) {
+        self.state.broker.lock().unwrap().stored(
+            (r.author, r.path.clone()),
+            Record {
+                value: Arc::new(Value(r.clone())),
+                props: r.props().into(),
+                retain: r.flags & 3 == 2,
+                expires: r.expires,
+                origin: self.origin,
+            },
+        );
+        self.state.wake.send_replace(());
+    }
+    pub fn prune(&mut self, keep: impl Fn(Id, &str) -> bool) {
+        self.state.broker.lock().unwrap().prune(keep)
+    }
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+pub async fn start(cfg: Config, own: Id) -> Result<Server, String> {
+    cfg.validate()?;
+    let mut listeners = vec![];
+    for (ws, addrs) in [(false, &cfg.listen), (true, &cfg.ws)] {
+        for addr in addrs {
+            listeners.push((TcpListener::bind(addr).await.map_err(err)?, ws));
+        }
+    }
+    let (tx, rx) = mpsc::channel(16);
+    let limit = Arc::new(Semaphore::new(cfg.max_connections));
+    let state = Arc::new(State {
+        counters: Mutex::default(),
+        limit: limit.clone(),
+        broker: Mutex::new(Broker::new(own, cfg.max_subscriptions)),
+        tx,
+        wake: watch::channel(()).0,
+        cfg,
+        auth: Arc::new(Semaphore::new(
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .saturating_sub(1)
+                .clamp(1, 4),
+        )),
+        fail: Mutex::default(),
+        token: AtomicU64::new(1),
+        own,
+    });
+    for (listener, ws) in listeners {
+        let state = state.clone();
+        let limit = limit.clone();
+        tokio::spawn(async move {
+            loop {
+                let result = tokio::select! {_=state.tx.closed()=>break,r=listener.accept()=>r};
+                let Ok((socket, addr)) = result else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let Ok(slot) = limit.clone().try_acquire_owned() else {
+                    state.count("limit", 1);
+                    continue;
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    serve(state, socket, ws, addr.ip()).await;
+                });
+            }
+        });
+    }
+    Ok(Server {
+        rx,
+        state,
+        origin: 0,
+    })
+}
+struct Transport {
+    state: Arc<State>,
+    socket: TcpStream,
+    ws: bool,
+    decoder: ws::Decoder,
+    raw: Vec<u8>,
+    buf: Vec<u8>,
+    pos: usize,
+    max: usize,
+}
+type ResultCode<T> = Result<T, u8>;
+impl Transport {
+    async fn raw_write(&mut self, b: &[u8]) -> ResultCode<()> {
+        timeout(Duration::from_secs(60), self.socket.write_all(b))
+            .await
+            .map_err(|_| 0)?
+            .map_err(|_| 0)
+    }
+    async fn send(&mut self, b: &[u8]) -> ResultCode<()> {
+        if b.is_empty() {
+            return Ok(());
+        }
+        self.state.count("tx_bytes", b.len() as u64);
+        if b.len() > self.max {
+            return Err(0x95);
+        }
+        if self.ws {
+            let mut frame = vec![];
+            ws::binary(&mut frame, b);
+            self.raw_write(&frame).await
+        } else {
+            self.raw_write(b).await
+        }
+    }
+    async fn read(&mut self) -> ResultCode<()> {
+        let mut b = [0; 8192];
+        let n = self.socket.read(&mut b).await.map_err(|_| 0)?;
+        if n == 0 {
+            return Err(0);
+        }
+        if self.ws {
+            self.raw.extend(&b[..n])
+        } else {
+            self.buf.extend(&b[..n])
+        }
+        Ok(())
+    }
+    async fn handshake(&mut self) -> ResultCode<()> {
+        while self.ws {
+            match ws::handshake(&self.raw) {
+                ws::Handshake::Accept { response, used } => {
+                    self.raw_write(&response).await?;
+                    self.raw.drain(..used);
+                    break;
+                }
+                ws::Handshake::Refuse { response, why } => {
+                    let _ = why;
+                    self.state.count("ws_refused", 1);
+                    self.raw_write(&response).await?;
+                    return Err(0);
+                }
+                ws::Handshake::Partial => self.read().await?,
+            }
+        }
+        Ok(())
+    }
+    async fn receive(&mut self, ready: bool) -> ResultCode<Packet> {
+        let cap = if ready {
+            ws::MAX_FRAME
+        } else {
+            ws::MAX_FRAME_BEFORE_CONNECT
+        };
+        loop {
+            let b = &self.buf[self.pos..];
+            if let Some((offset, n)) = frame(b)? {
+                if n > cap {
+                    return Err(0x95);
+                }
+                self.state.count("rx_bytes", n as u64);
+                let p = decode(b[0], &b[offset..n]);
+                self.pos += n;
+                return p;
+            }
+            if b.len() > cap {
+                return Err(0x95);
+            }
+            if self.pos != 0 {
+                self.buf.drain(..self.pos);
+                self.pos = 0;
+            }
+            if self.ws {
+                match self.decoder.decode(&self.raw, cap) {
+                    Err(e) => {
+                        let mut resp = vec![];
+                        ws::close(&mut resp, e.code);
+                        self.raw_write(&resp).await?;
+                        return Err(0);
+                    }
+                    Ok(Some((f, n))) => {
+                        self.raw.drain(..n);
+                        let mut resp = vec![];
+                        match f {
+                            ws::Frame::Data(b) => self.buf.extend(b),
+                            ws::Frame::Pong => (),
+                            ws::Frame::Ping(v) => {
+                                ws::pong(&mut resp, &v);
+                                self.raw_write(&resp).await?
+                            }
+                            ws::Frame::Close(c) => {
+                                ws::close(&mut resp, c.unwrap_or(ws::CLOSE_NORMAL));
+                                self.raw_write(&resp).await?;
+                                return Err(0);
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(None) => (),
+                }
+            }
+            self.read().await?;
+        }
+    }
+}
+async fn login(
+    state: &State,
+    io: &mut Transport,
+    ip: IpAddr,
+) -> ResultCode<(Box<Connect>, Rights)> {
+    io.handshake().await?;
+    let mut c = match io.receive(false).await? {
+        Packet::Legacy => {
+            io.send(&[32, 2, 0, 1]).await?;
+            return Err(0);
+        }
+        Packet::Connect(c) => c,
+        _ => return Err(0x82),
+    };
+    io.max = c.props.max.unwrap_or(u32::MAX) as usize;
+    if c.id.is_empty() && !c.clean {
+        return Err(0x85);
+    }
+    let u = state.cfg.users.iter().find(|u| u.name == c.user);
+    let hash = u.or(state.cfg.users.first()).ok_or(0x87)?.hash.clone();
+    let pass = c.password.take().unwrap_or_default();
+    let permit = state.auth.clone().acquire_owned().await.map_err(|_| 0)?;
+    let ok = tokio::task::spawn_blocking(move || {
+        let _p = permit;
+        verify_password(&pass, &hash) && !pass.is_empty()
+    })
+    .await
+    .map_err(|_| 0)?;
+    let delay = {
+        let mut fail = state.fail.lock().unwrap();
+        fail.retain(|_, (t, _)| t.elapsed().as_secs() < 300);
+        if !ok || u.is_none() {
+            let delay = fail.get(&ip).map_or(1, |(_, n)| (2 * n).min(30));
+            if fail.len() < 4096 {
+                fail.insert(ip, (Instant::now(), delay));
+            }
+            delay
+        } else {
+            fail.remove(&ip);
+            0
+        }
+    };
+    if delay > 0 {
+        return Err(0x86);
+    }
+    let u = u.unwrap();
+    let expand = |list: &Option<Vec<String>>| {
+        list.as_ref().map(|l| {
+            l.iter()
+                .map(|p| p.replace("{self}", &hex(&state.own)))
+                .collect()
+        })
+    };
+    Ok((
+        c,
+        Rights {
+            publish: expand(&u.publish),
+            subscribe: expand(&u.subscribe),
+        },
+    ))
+}
+async fn serve(s: Arc<State>, socket: TcpStream, ws: bool, ip: IpAddr) {
+    let _ = socket.set_nodelay(true);
+    let mut io = Transport {
+        state: s.clone(),
+        socket,
+        ws,
+        decoder: Default::default(),
+        raw: vec![],
+        buf: vec![],
+        pos: 0,
+        max: MAX_PACKET,
+    };
+    let (mut connect, rights) = match timeout(Duration::from_secs(10), login(&s, &mut io, ip)).await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(code)) if code != 0 => {
+            s.count(
+                if code == 0x86 {
+                    "auth_failures"
+                } else {
+                    "refused"
+                },
+                1,
+            );
+            if code == 0x86 {
+                let delay = s
+                    .fail
+                    .lock()
+                    .unwrap()
+                    .get(&ip)
+                    .map_or(1, |(_, delay)| *delay);
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+            let _ = io.send(&connack(code, false, None)).await;
+            return;
+        }
+        _ => return,
+    };
+    s.count("connects", 1);
+    let token = s.token.fetch_add(1, Ordering::Relaxed);
+    let assigned = connect.id.is_empty();
+    if assigned {
+        connect.id = format!("rtsk-auto-{token}")
+    }
+    let (mut c, present) = s
+        .broker
+        .lock()
+        .unwrap()
+        .open(&connect, rights, token, now());
+    s.wake.send_replace(());
+    let mut will = connect.will.take();
+    let reply = connack(0, present, assigned.then_some(&connect.id));
+    if io.send(&reply).await.is_ok() {
+        match run(&s, &mut io, &mut c, connect.keep).await {
+            Ok(false) => will = None,
+            Err(reason) if reason != 0 => {
+                s.count(
+                    if reason == 0x8d {
+                        "timeouts"
+                    } else {
+                        "protocol_errors"
+                    },
+                    1,
+                );
+                let _ = io.send(&packet(224, &[reason])).await;
+            }
+            _ => (),
+        }
+    }
+    let mut b = s.broker.lock().unwrap();
+    if let Some(p) = will {
+        let ttl = p
+            .props
+            .ttl
+            .map_or(rtsk_core::consts::APP_TTL, u64::from)
+            .min(rtsk_core::consts::TTL_MAX);
+        if b.will(&c, p, ttl, now()).is_ok() {
+            s.wake.send_replace(());
+        }
+    }
+    b.close(&c, now());
+}
+async fn run(s: &State, io: &mut Transport, c: &mut Connection, keep: u16) -> ResultCode<bool> {
+    let mut wake = s.wake.subscribe();
+    let interval = Duration::from_millis(if keep == 0 {
+        u32::MAX as u64
+    } else {
+        keep as u64 * 1500
+    });
+    let mut deadline = Instant::now() + interval;
+    loop {
+        if !s.broker.lock().unwrap().active(c) {
+            return Err(0x8e);
+        }
+        let outbound = s.broker.lock().unwrap().next(c, now());
+        if let Some(ref bytes) = outbound {
+            io.send(bytes).await?;
+            s.count("sent", 1);
+        }
+        let p = tokio::select! {
+        biased;
+        _=s.tx.closed()=>return Err(0x8b),
+        _=tokio::time::sleep_until(deadline),if keep>0=>return Err(0x8d),
+        packet=io.receive(true)=>packet?,
+        _=wake.changed()=>continue,
+        _=tokio::task::yield_now(),if outbound.is_some()=>continue,
+        };
+        deadline = Instant::now() + interval;
+        let reply = match p {
+            Packet::Publish(mut p) => {
+                c.resolve(&mut p)?;
+                let duplicate = s.broker.lock().unwrap().duplicate(c, &p);
+                let route = s.broker.lock().unwrap().route(c, &p);
+                let code = if let Some(code) = duplicate {
+                    code
+                } else {
+                    match route {
+                        Ok((target, path)) => {
+                            let (reply, rx) = oneshot::channel();
+                            let req = Request {
+                                origin: c.token,
+                                target,
+                                path,
+                                value: std::mem::take(&mut p.value),
+                                props: std::mem::take(&mut p.props.tlv),
+                                retain: p.flags & 1 != 0,
+                                ttl: p.props.ttl,
+                                reply,
+                            };
+                            s.tx.send(req).await.map_err(|_| 0x8b)?;
+                            rx.await.map_err(|_| 0x8b)?
+                        }
+                        Err(code) => code,
+                    }
+                };
+                s.count(
+                    if duplicate.is_some() {
+                        "duplicates"
+                    } else {
+                        match code {
+                            0 => "publishes",
+                            0x87 => "acl_pub",
+                            0x95 => "oversized",
+                            0x90 => "topic_errors",
+                            _ => "publish_rejected",
+                        }
+                    },
+                    1,
+                );
+                if code == 0x93 || code != 0 && p.id == 0 {
+                    return Err(code);
+                }
+                s.broker.lock().unwrap().finish(c, &p, code)
+            }
+            Packet::Disconnect(reason, expiry) => {
+                if let Some(expiry) = expiry {
+                    if c.expiry == 0 && expiry > 0 {
+                        return Err(0x82);
+                    }
+                    c.expiry = expiry;
+                }
+                return Ok(reason == 4);
+            }
+            other => {
+                let reply = s.broker.lock().unwrap().control(c, other)?;
+                if reply.first() == Some(&144)
+                    && let Some((offset, _)) = frame(&reply)?
+                {
+                    for code in &reply[offset + 3..] {
+                        s.count(
+                            if *code < 128 {
+                                "subscriptions"
+                            } else {
+                                "subscribe_rejected"
+                            },
+                            1,
+                        );
+                        match code {
+                            0x87 => s.count("acl_sub", 1),
+                            0x97 => s.count("subscribe_limit", 1),
+                            _ => (),
+                        }
+                    }
+                }
+                reply
+            }
+        };
+        io.send(&reply).await?;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    proptest! {#[test]fn ws_fuzz(buf in proptest::collection::vec(any::<u8>(),0..1000)){
+    let _=ws::handshake(&buf);let _=ws::Decoder::default().decode(&buf,ws::MAX_FRAME);
+    }}
+    #[test]
+    fn hash_limit() {
+        let hash = hash_password(b"hello");
+        assert!(check_hash(&hash).is_ok());
+        assert!(check_hash(&hash.replace("m=19456", "m=2097152")).is_err());
+    }
+}

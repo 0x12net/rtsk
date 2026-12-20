@@ -1,0 +1,155 @@
+"""Exercise invitation, MQTT, P4 and revocation through public interfaces."""
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+BIN = sys.argv[1]
+
+
+def cli(*args):
+    return subprocess.check_output([BIN, *args], timeout=10, text=True).strip()
+
+
+def terminal(*args):
+    pid, fd = pty.fork()
+    if not pid:
+        os.execl(BIN, BIN, *args)
+    output = b''
+    try:
+        while True:
+            if not select.select([fd], [], [], 10)[0]:
+                os.kill(pid, 9)
+                raise TimeoutError(args)
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            output += chunk
+            if output.endswith(b'Passphrase: '):
+                time.sleep(0.03)
+                os.write(fd, b'long test passphrase\n')
+    finally:
+        os.close(fd)
+        _, status = os.waitpid(pid, 0)
+    assert status == 0, (args, output)
+
+
+def ports(kind):
+    group = [socket.socket(type=kind) for _ in range(3)]
+    for s in group:
+        s.bind(('127.0.0.1', 0))
+    return [s.getsockname()[1] for s in group]
+
+
+def string(b):
+    return len(b).to_bytes(2, 'big') + b
+
+
+def request(s, kind, data):
+    s.sendall(bytes([kind, len(data)]) + data)
+    return receive(s)
+
+
+def receive(s):
+    kind = s.recv(1)[0]
+    length, mult = 0, 1
+    while True:
+        x = s.recv(1)[0]
+        length += (x & 127) * mult
+        if x < 128:
+            break
+        mult *= 128
+    return kind, s.recv(length, socket.MSG_WAITALL)
+
+
+def connect(port):
+    until = time.monotonic() + 5
+    while True:
+        try:
+            s = socket.create_connection(('127.0.0.1', port), timeout=5)
+            break
+        except ConnectionRefusedError:
+            if time.monotonic() > until:
+                raise
+            time.sleep(.05)
+    kind, reply = request(s, 0x10, string(b'MQTT') + bytes([5, 194, 0, 60, 0]) +
+                          string(b'e2e') + string(b'u') + string(b'secret'))
+    assert kind == 0x20 and reply[1] == 0, reply
+    return s
+
+
+def publish(s, path, value, reason=0):
+    kind, reply = request(s, 0x33, string(path) + b'\0\x01\0' + value)
+    assert kind == 0x40 and (reply[2:3] or b'\0') == bytes([reason]), reply
+
+
+def wait_for(condition):
+    until = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < until, 'state propagation timed out'
+        time.sleep(.05)
+
+
+def run(children):
+    addresses = [f'127.0.0.1:{p}' for p in ports(socket.SOCK_DGRAM)]
+    tcp = ports(socket.SOCK_STREAM)
+    cli('admin', 'init', '--network', 'test')
+    for name, addr in zip('abc', addresses):
+        cli('admin', 'add-node', '--name', name, '--generate-key', '--addr', addr)
+    cli('admin', 'sign')
+    password = subprocess.check_output([BIN, 'passwd'], input='secret\n', text=True).strip()
+    for name, addr, port in zip('abc', addresses, tcp):
+        terminal('admin', 'invite', '--name', name, '--bootstrap', addresses[0],
+                 '--log2n', '12')
+        cfg = Path(name, 'rtsk.yaml')
+        terminal('join', f'{name}.invite', '--config', str(cfg))
+        with cfg.open('a') as file:
+            file.write(f"\nplain_network: true\nlisten: ['{addr}']\n"
+                       f"mqtt:\n  listen: ['127.0.0.1:{port}']\n  ws: []\n"
+                       f"  users: [{{name: u, hash: '{password}'}}]\n")
+        cli('check', '--config', str(cfg))
+        children.append(subprocess.Popen([BIN, 'run', '--config', str(cfg)]))
+
+    def status(name):
+        return json.loads(cli('status', '--config', name + '/rtsk.yaml'))
+
+    def update():
+        serial = int(cli('admin', 'sign').split()[-1])
+        cli('manifest', 'load', 'rtsk-admin/manifest.signed', '--config', 'a/rtsk.yaml')
+        wait_for(lambda: all(status(n)['manifest'] == serial for n in 'abc'))
+
+    a, b, c = map(connect, tcp)
+    kind, ack = request(c, 0x82, b'\0\x01\0' + string(b'+/state') + b'\0')
+    assert kind == 0x90 and ack[-1] == 0, ack
+    publish(a, b'a/state', b'local')
+    assert receive(c)[1].endswith(b'local')
+    publish(a, b'b/state', b'denied')
+    wait_for(lambda: status('b')['diag'].get('to.denied', 0) > 0)
+    cli('admin', 'accept-to', 'b', '--from', 'a', '--paths', 'state')
+    update()
+    publish(a, b'b/state', b'allowed')
+    assert receive(c)[1].endswith(b'allowed')
+    cli('admin', 'remove-node', 'b')
+    update()
+    publish(b, b'b/state', b'excluded', 0x87)
+
+
+with tempfile.TemporaryDirectory() as temp:
+    os.chdir(temp)
+    processes = []
+    try:
+        run(processes)
+    finally:
+        for child in processes:
+            child.terminate()
+        for child in processes:
+            child.wait(timeout=10)

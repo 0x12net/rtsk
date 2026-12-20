@@ -440,6 +440,9 @@ dependencies = [
 [[package]]
 name = "rtsk-mqtt"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "rtsk-node"

@@ -24,3 +24,7 @@ Maximum Packet Size is 1 MiB + 1 KiB + 64 KiB. Publish failures include 0x87 (AC
 | 4 | Correlation Data |
 | 5 | User Property string pair, repeatable |
 | 6 | P4 source, 16-byte author and 8-byte request sequence, delivered as User Property `rtsk-source` with value `<node_id>:<seq>` |
+
+## Session details
+
+A Will is restricted to the local namespace. Schedule it for the earlier of Will Delay and Session Expiry. A resumed session cancels the pending Will. Wills use a separate local cache of 256 topics. Signed retained values take precedence during replay. Record type 5 encodes two UTF-8 strings, each preceded by its two-byte length. The property name `rtsk-source` is reserved for the broker.

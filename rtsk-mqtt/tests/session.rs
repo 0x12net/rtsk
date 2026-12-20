@@ -1,0 +1,130 @@
+//! Cross-packet semantics from a client's perspective.
+use rtsk_mqtt::{Broker, Record, Rights, codec::*};
+use std::sync::Arc;
+
+fn connect() -> Connect {
+    Connect {
+        clean: false,
+        id: "client".into(),
+        user: "u".into(),
+        password: None,
+        keep: 60,
+        props: Props {
+            receive: Some(1),
+            expiry: Some(120),
+            ..Default::default()
+        },
+        will: None,
+    }
+}
+fn broker() -> Broker {
+    let mut b = Broker::new([1; 16], 16384);
+    b.names.insert("a".into(), [1; 16]);
+    b.names.insert("b".into(), [2; 16]);
+    b
+}
+fn record(value: u8) -> Record {
+    Record {
+        value: Arc::new(vec![value]),
+        props: vec![],
+        expires: 100,
+        retain: true,
+        origin: 0,
+    }
+}
+fn publish(b: &[u8]) -> Publish {
+    let (off, end) = frame(b).unwrap().unwrap();
+    let Packet::Publish(p) = decode(b[0], &b[off..end]).unwrap() else {
+        panic!()
+    };
+    p
+}
+#[test]
+fn resume_rechecks_rights_and_delivers_latest() {
+    let mut b = broker();
+    let setup = connect();
+    let (mut c, _) = b.open(&setup, Rights::default(), 1, 0);
+    b.control(&c, Packet::Subscribe(1, None, vec![("#".into(), 1)]))
+        .unwrap();
+    b.stored(([2; 16], "temp".into()), record(1));
+    let sent = publish(&b.next(&mut c, 1).unwrap());
+    assert_eq!(sent.flags, 2);
+    assert_eq!(sent.value, [1]);
+    b.close(&c, 2);
+    b.stored(([2; 16], "temp".into()), record(2));
+    b.stored(([2; 16], "private".into()), record(3));
+    let acl = Rights {
+        subscribe: Some(vec!["b/temp".into()]),
+        publish: Some(vec![]),
+    };
+    let (mut c, present) = b.open(&setup, acl, 2, 5);
+    assert!(present);
+    let resumed = publish(&b.next(&mut c, 6).unwrap());
+    assert_eq!(resumed.value, [2]);
+    assert_eq!(resumed.flags, 2);
+    assert_eq!(resumed.props.ttl, Some(94));
+    b.control(&c, Packet::Ack(64, resumed.id)).unwrap();
+    assert!(b.next(&mut c, 7).is_none());
+    assert_eq!(b.route(&c, &resumed), Err(0x87));
+}
+#[test]
+fn qos2_survives_resume_until_pubrel() {
+    let mut b = broker();
+    let setup = connect();
+    let (mut c, _) = b.open(&setup, Rights::default(), 1, 1);
+    for id in 1..=256 {
+        let p = Publish {
+            flags: 4,
+            id,
+            topic: "a/x".into(),
+            value: vec![],
+            props: Props::default(),
+        };
+        assert_eq!(b.duplicate(&c, &p), None);
+        assert_eq!(b.finish(&mut c, &p, 0)[0], 80);
+    }
+    b.close(&c, 2);
+    let (c, present) = b.open(&setup, Rights::default(), 2, 3);
+    assert!(present);
+    let mut p = Publish {
+        flags: 12,
+        id: 257,
+        topic: "a/x".into(),
+        value: vec![],
+        props: Props::default(),
+    };
+    assert_eq!(b.duplicate(&c, &p), Some(0x93));
+    p.id = 1;
+    assert_eq!(b.duplicate(&c, &p), Some(0));
+    for ack in [0, 146] {
+        assert_eq!(
+            b.control(&c, Packet::Ack(98, 1)).unwrap(),
+            [112, 3, 0, 1, ack]
+        );
+    }
+    assert_eq!(b.duplicate(&c, &p), None);
+}
+#[test]
+fn packet_limit_and_aliases_are_connection_local() {
+    let mut b = broker();
+    let mut setup = connect();
+    setup.props.max = Some(8);
+    setup.props.aliases = 1;
+    let (mut c, _) = b.open(&setup, Rights::default(), 1, 0);
+    b.control(&c, Packet::Subscribe(1, None, vec![("a/temp".into(), 0)]))
+        .unwrap();
+    let topic = ([1; 16], "temp".to_owned());
+    b.stored(topic.clone(), record(42));
+    assert!(b.next(&mut c, 1).is_none());
+    for token in [2, 3] {
+        b.close(&c, 2);
+        setup.props.max = Some(1000);
+        (c, _) = b.open(&setup, Rights::default(), token, 3);
+        for first in [true, false] {
+            b.stored(topic.clone(), record(42));
+            let p = publish(&b.next(&mut c, 4).unwrap());
+            assert_eq!(p.topic.is_empty(), !first);
+            assert_eq!(p.props.alias, Some(1));
+        }
+    }
+}

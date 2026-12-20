@@ -6,4 +6,9 @@
 //! This keeps the core deterministic, so the simulator (`rtsk-sim`) runs
 //! the same code as the product.
 //!
-//! Modules arrive in blocks 2 and 3 of `PLAN.md`.
+pub mod consts;
+pub mod db;
+pub mod id;
+pub mod manifest;
+pub mod record;
+pub mod snapshot;

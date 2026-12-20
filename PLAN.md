@@ -9,19 +9,7 @@ Status: `[ ]` todo, `[~]` doing, `[x]` done, `[!]` blocked (say why).
 
 ## Current
 
-## Block 1. Preconditions (owner plan)
-
-- [x] 1.2 Write requirements, protocol, MQTT and operator docs
-  - do: resolve references and translate
-  - check: lint and review
-- [!] 1.3 Overlay measurements pending the namespace stand
-  - do: run isolated overlay trials
-  - check: RSS, CPU, latency and source filtering
-- [!] 1.4 ARM builds passed, MIPS needs a sysroot (D-01)
-  - do: compile ARM and MIPS binaries
-  - check: inspect ELF targets
-
-**Acceptance:** checks, measurement table and cross builds.
+No block is open.
 
 ## Backlog
 
@@ -33,9 +21,6 @@ when it starts.
    `MQTT.md`: plan 10; `README.md`); overlay measurements on the mb stand
    (yggtail and tailscaled under the weak device's limits, `OVERLAY.md`);
    cross builds for aarch64, armv7 and MIPS musl.
-2. **Records, base, manifest** (plan 3, 4, 5, 8): ids and signatures,
-   record format, manifest, base with checks, quotas, TTL, watermarks,
-   snapshot.
 3. **Protocol and delivery** (plan 6, 7, 8, 9, 13): wire messages,
    per-peer reliability and fragments, direct push, anti-entropy,
    addresses, start, P4, core log events.

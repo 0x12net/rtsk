@@ -137,7 +137,24 @@ def run(children):
     cli('admin', 'accept-to', 'b', '--from', 'a', '--paths', 'state')
     update()
     publish(a, b'b/state', b'allowed')
-    assert receive(c)[1].endswith(b'allowed')
+    applied = receive(c)[1]
+    assert applied.endswith(b'allowed')
+
+    # P4 carries opaque binary correlation data. B owns the reply topic.
+    reply_topic = applied[2:34] + b'/reply'
+    for client, topic in [(a, reply_topic), (b, b'b/state')]:
+        kind, ack = request(client, 0x82, b'\0\x02\0' + string(topic) + b'\x20')
+        assert kind == 0x90 and ack[-1] == 0
+    correlation = b'\x09' + string(b'\x00\xff')
+    props = b'\x08' + string(reply_topic) + correlation
+    kind, ack = request(a, 0x32, string(b'b/state') + b'\0\x03' + bytes([len(props)]) + props + b'on')
+    assert kind == 0x40 and ack[2] == 0
+    kind, command = receive(b)
+    assert kind == 0x30 and props in command and b'rtsk-source' in command and command.endswith(b'on')
+    kind, ack = request(b, 0x32, string(reply_topic) + b'\0\x04' + bytes([len(correlation)]) + correlation + b'ok')
+    assert kind == 0x40 and ack[2] == 0
+    kind, result = receive(a)
+    assert kind == 0x30 and correlation in result and result.endswith(b'ok')
     cli('admin', 'remove-node', 'b')
     update()
     publish(b, b'b/state', b'excluded', 0x87)

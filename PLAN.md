@@ -1,27 +1,30 @@
 # Plan
 
-The only task list: the open block and the backlog. How blocks are planned,
-executed and closed: the `run-block` skill. Requirements: `docs/` (written
-in block 1); until then the owner's plan in `.local/PLAN.ru.md`, whose
-sections are named below as "plan N".
+This file tracks the current block and outstanding tasks. The `run-block` skill defines the workflow. See `docs/` for requirements and `docs/VALIDATION.md` for measurements.
 
 Status: `[ ]` todo, `[~]` doing, `[x]` done, `[!]` blocked (say why).
 
 ## Current
 
-No block is open.
+## Block 8. Device measurements and verification (owner plan)
 
-## Backlog
+Record device constraints, procedures and outstanding acceptance checks.
 
-Blocks in order; each is planned in detail from the plan sections it names
-when it starts.
+- [!] 8.1 Full-base memory and CPU measured with yggtail and swap, C7 needs a confirmed device budget (D-02)
+  - do: measure the process with 30 full quotas and test the provisional cgroup limits
+  - check: weak scenario and cold-start probe and workspace checks
+- [x] 8.2 Operator procedures
+  - do: verify enrollment, maintenance, backup and cross-build recipes
+  - check: verify CLI and build instructions and workspace checks
+- [x] 8.3 Final validation
+  - do: record pass, failure and coverage for each acceptance target
+  - check: heavy suite and stand evidence and workspace checks
 
-1. **Docs and preconditions** (plan 1, 17 block 1): docs from the plan
-   (`REQUIREMENTS.md`: plan 0, 2, 4, 5; `PROTOCOL.md`: plan 5.2, 6, 7;
-   `MQTT.md`: plan 10; `README.md`); overlay measurements on the mb stand
-   (yggtail and tailscaled under the weak device's limits, `OVERLAY.md`);
-   cross builds for aarch64, armv7 and MIPS musl.
-8. **Weak device and release** (plan 18): measurements under the weak
-   device's limits, operator procedures, final check.
+**Acceptance:** All C1-C11 verified with a confirmed device budget.
 
-Open owner decisions: the memory budget of the weak device (criterion C7).
+## Outstanding prerequisites
+
+- [!] 1.3 Validate overlay source rejection in a live trial. Optional Tailscale and Headscale binaries are unavailable.
+- [x] 1.4 Verified the Linux ARM64 cross-build.
+- [!] 7.4 Optional Tailscale stand mode needs external binaries.
+- [!] 8.1 Confirm the weak device budget. A full replica exceeds the provisional limit (D-02).

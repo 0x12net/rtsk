@@ -79,3 +79,5 @@ Snapshot records begin with the active signed manifest. Each applied entry conta
 The seq file is an ASCII decimal exclusive upper bound with a newline. After manifest replacement persist the trusted root keys in trusted-roots.json as a JSON array of hex strings. On subsequent starts the node uses these roots for local verification. A fresh data directory starts with the configured keys.
 
 Invitation salt is 16 bytes and nonce is 24 bytes. Encode these fields and ciphertext including the authentication tag in standard padded base64. The final three associated-data fields are one byte each. Refuse a passphrase shorter than 8 characters or, below log2n 15, shorter than 16.
+
+When several WANT replies share a peer queue, rotate streams after complete records. Preserve the sequence order within each stream and the ACK barrier before its DONE.

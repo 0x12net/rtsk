@@ -14,4 +14,4 @@ One-way UDP latency in milliseconds. Separate burst trial of 2000 datagrams of 5
 | yggtail | 0% | 2000 | 0.54 | 4.15 | 6.08 |
 | yggtail | 5% | 2000 | 0.46 | 531.35 | 624.02 |
 
-Source authentication was not independently verified. Tailscale measurements require separate binaries and are pending. These tests cover only the overlay, excluding the broker and database.
+The yggtail receive path checks the sender key against membership and compares the IPv6 source to the address or subnet associated with that key. The ipv6rwc tests passed. The namespace latency trial did not independently exercise forged sources. Tailscale measurements require separate binaries and are pending. These tests cover only the overlay, excluding the broker and database.

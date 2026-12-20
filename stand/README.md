@@ -29,3 +29,5 @@ Use `stand/stand.py --run DIR status --json` while running. Logs and timestamps 
 A delivery set check covers the application data. It does not compare internal watermarks. Review broker logs and verify the sample count and workload before claiming a production criterion.
 
 The harness configures static IPv4 neighbors in each non-NAT namespace because multiple full meshes otherwise exhaust the host's shared dynamic neighbor table. Splits use bridge-port pairs as well as IP pairs to include link-local overlay connections. Before workload generation the runner waits for the expected signed node statuses, live peers and MQTT subscriptions. Enrollment and discovery time are outside publication latency.
+
+In the weak trial each author keeps four large records live. Its remaining 220 quota bytes hold one 99-byte sample and the record overhead. The pilot updates that fifth topic three times, ten seconds apart, and labels each sample separately. Verify that all subscribers received each update and that the measured node still holds at least four MiB per author. Check swap usage separately when interpreting memory.max.

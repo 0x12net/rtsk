@@ -311,13 +311,19 @@ def scenario():
         print("broker full database RSS KiB",rss,flush=True)
         began=time.monotonic()
         for i in initial:
-            publish(i,3,10000,512)
+            # 4 * (1048400 + 114 + len("bench/0")) leaves 220 bytes.
+            # Reuse a fifth topic for 99-byte samples, keeping all 4 MiB live.
+            ctl("exec",i,"--bg","--",BENCH,"pilot",f"n{i}",3,10000,99)
         time.sleep(30)
         rss, cpu_end, end=resource_usage(n)
         elapsed=time.monotonic()-began
         cpu=(cpu_end-cpu_start)*100/elapsed
         print("weak group CPU %", (end-first)/elapsed/10000)
         print("broker CPU %",cpu,"RSS KiB",rss)
+        check(7,initial,10)
+        status=json.loads(command("status","--config",conf(n)))
+        if status["bytes"]<len(initial)*4*1024*1024:
+            raise RuntimeError("pilot displaced full-base data")
         if cpu>=10:
             raise RuntimeError("C7 broker CPU limit exceeded")
 

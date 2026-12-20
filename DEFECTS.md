@@ -16,6 +16,10 @@ Format:
 
 ---
 
-## D-01 [ ] build: MIPS sysroot unavailable
-- found: 2026-12-20, task 1.4 | repro: MIPS command in README with rust-lld
-- expected / actual: nightly builds std, link fails without target libc and libgcc_s
+## D-01 [-] build: MIPS sysroot unavailable
+- Closed by owner decision. MIPS and ARMv7 are outside the supported platform set.
+
+## D-02 [ ] node: full database exceeds the provisional 64 MiB budget
+- found: 2026-12-20, task 8.1 | repro: full_snapshot in rtsk-node/tests/footprint.rs
+- expected / actual: C7 needs the owner's device budget. A 120 MiB base needs 129200 KiB RSS and 251316 KiB peak on the test host, excluding the overlay.
+- constrained trial: completed with yggtail and paging, peak sampled swap 126996480 bytes. See docs/VALIDATION.md for CPU and memory figures.

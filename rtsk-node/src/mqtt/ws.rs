@@ -263,8 +263,13 @@ impl Decoder {
 
 /// Appends a server frame (unmasked, FIN) with `opcode`.
 fn write_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8]) {
+    header(out, opcode, payload.len());
+    out.extend_from_slice(payload);
+}
+
+pub(super) fn header(out: &mut Vec<u8>, opcode: u8, len: usize) {
     out.push(0x80 | opcode);
-    match payload.len() {
+    match len {
         n if n < 126 => out.push(n as u8),
         n if n <= u16::MAX as usize => {
             out.push(126);
@@ -275,7 +280,6 @@ fn write_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8]) {
             out.extend_from_slice(&(n as u64).to_be_bytes());
         }
     }
-    out.extend_from_slice(payload);
 }
 
 /// A binary frame with MQTT bytes.

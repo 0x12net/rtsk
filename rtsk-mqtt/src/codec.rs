@@ -4,6 +4,8 @@ type Result<T> = std::result::Result<T, u8>;
 #[derive(Default, Debug)]
 pub struct Props {
     pub tlv: Vec<u8>,
+    pub utf8: bool,
+    pub omit_problems: bool,
     pub ttl: Option<u32>,
     pub expiry: Option<u32>,
     pub max: Option<u32>,
@@ -28,6 +30,14 @@ pub struct Publish {
     pub id: u16,
     pub props: Props,
     pub value: Vec<u8>,
+}
+impl Publish {
+    pub fn check_payload(&self) -> Result<()> {
+        if self.props.utf8 && std::str::from_utf8(&self.value).is_err() {
+            return Err(0x99);
+        }
+        Ok(())
+    }
 }
 pub enum Packet {
     Legacy,
@@ -117,8 +127,14 @@ pub(crate) fn properties(bytes: &[u8], allowed: &[u8]) -> Result<Props> {
         let raw = r.0;
         let ty = match k {
             1 | 23 | 25 => {
-                if r.byte()? > 1 {
+                let value = r.byte()?;
+                if value > 1 {
                     return Err(0x81);
+                }
+                if k == 1 {
+                    p.utf8 = value == 1;
+                } else if k == 23 {
+                    p.omit_problems = value == 0;
                 }
                 u8::from(k == 1)
             }
@@ -216,13 +232,15 @@ pub fn decode(h: u8, b: &[u8]) -> Result<Packet> {
             let props = r.props(&[17, 33, 39, 34, 25, 23, 38, 21, 22])?;
             let id = r.text()?.into();
             let will = if f & 4 != 0 {
-                Some(Publish {
+                let publication = Publish {
                     flags: (f >> 2) & 6 | (f >> 5) & 1,
                     id: 0,
                     props: r.props(&[24, 1, 2, 3, 8, 9, 38])?,
                     topic: r.text()?.into(),
                     value: r.bytes()?.into(),
-                })
+                };
+                publication.check_payload()?;
+                Some(publication)
             } else {
                 None
             };
@@ -429,6 +447,25 @@ mod tests {
         t.extend(55u64.to_be_bytes());
         let out = outgoing(&t).unwrap();
         assert!(out.ends_with(format!("{}:55", "01".repeat(16)).as_bytes()));
+    }
+    #[test]
+    fn payload_format() {
+        for (indicator, expected) in [(0, Ok(())), (1, Err(0x99))] {
+            let Packet::Publish(mut p) = decode(48, &[0, 1, 97, 2, 1, indicator, 255]).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(p.check_payload(), expected);
+            p.value = vec![0, 0xc3, 0xa9];
+            assert!(p.check_payload().is_ok());
+        }
+        assert!(matches!(
+            decode(
+                16,
+                b"\0\x04MQTT\x05\x06\0\0\0\0\0\x02\x01\x01\0\x01a\0\x01\xff"
+            ),
+            Err(0x99)
+        ));
     }
     #[test]
     fn protocol() {

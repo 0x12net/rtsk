@@ -6,11 +6,19 @@ fn stamp() -> u64 {
         .unwrap()
         .as_micros() as u64
 }
+// A weak-device run must keep all four large retained records per author.
+fn destination(author: &str, i: usize, pilot: bool) -> (String, u64) {
+    let (topic, sequence) = if pilot { (4, i + 4) } else { (i, i) };
+    (format!("{author}/bench/{topic}"), sequence as u64)
+}
 fn main() -> std::io::Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 6 && args.get(1).map(String::as_str) != Some("sub") {
+    if !matches!(
+        (args.len(), args.get(1).map(String::as_str)),
+        (2, Some("sub")) | (6, Some("pub" | "pilot"))
+    ) {
         return Err(std::io::Error::other(
-            "usage: rtsk-bench sub | pub nID count interval_ms size",
+            "usage: rtsk-bench sub | pub|pilot nID count interval_ms size",
         ));
     }
     if args[1] == "sub" {
@@ -29,14 +37,25 @@ fn main() -> std::io::Result<()> {
         if i > 0 {
             std::thread::sleep(Duration::from_millis(args[4].parse().unwrap()))
         }
-        let key = format!("{}/bench/{i}", args[2]);
+        let (key, seq) = destination(&args[2], i, args[1] == "pilot");
         let tag = payload::Stamp {
             t: stamp(),
             node: args[2].trim_start_matches('n').parse().unwrap(),
-            seq: i as u64,
+            seq,
         };
         let value = payload::encode(tag, args[5].parse().unwrap());
         client.publish(&key, &value)?;
     }
     Ok(())
+}
+
+#[test]
+fn pilot_preserves_the_full_base() {
+    for i in 0..3 {
+        assert_eq!(
+            destination("n1", i, true),
+            (String::from("n1/bench/4"), 4 + i as u64)
+        );
+        assert_ne!(destination("n1", i, false).0, destination("n1", i, true).0);
+    }
 }

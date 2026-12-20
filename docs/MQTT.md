@@ -28,3 +28,30 @@ Maximum Packet Size is 1 MiB + 1 KiB + 64 KiB. Publish failures include 0x87 (AC
 ## Session details
 
 A Will is restricted to the local namespace. Schedule it for the earlier of Will Delay and Session Expiry. A resumed session cancels the pending Will. Wills use a separate local cache of 256 topics. Signed retained values take precedence during replay. Record type 5 encodes two UTF-8 strings, each preceded by its two-byte length. The property name `rtsk-source` is reserved for the broker.
+
+When Payload Format Indicator is 1, the broker validates UTF-8 for incoming publications and Wills. Invalid text gets 0x99. Binary payloads remain opaque. For common publication errors PUBACK and PUBREC include a short Reason String if Request Problem Information allows it and the response fits the client's packet limit.
+
+Unsent changes coalesce by topic. Once a QoS 1 packet is sent, the session holds the original value by reference until PUBACK. On resume, eligible unacknowledged packets go first in send order with DUP, the original packet ID and the remaining lifetime. The broker checks current rights and packet size again and rebuilds connection-specific aliases. Expired, unauthorized or oversized retries are discarded. The in-flight window is at most 256 packets and respects Receive Maximum. The session pauses further QoS 1 sends when their combined payloads and saved properties would exceed one maximum packet. Sessions do not survive a broker restart.
+
+## Optional application conventions
+
+Applications choose their own topics and encodings. RTSK forwards bytes and properties without interpreting schemas. For example, publish a retained temperature of 23.5 on `<id>/temp/value` using either encoding below.
+
+| Content Type | Payload Format Indicator | Payload |
+|---|---|---|
+| application/json | 1 | UTF-8 text `23.5` |
+| application/cbor | 0 | Hex bytes `f9 4d e0` |
+
+Publish stable metadata once per change on `<id>/temp/meta`, for example retained JSON `{"unit":"Cel"}`. Refresh before expiry if needed.
+
+Pending updates on the same topic can coalesce, even without RETAIN. Use desired state such as "set running" instead of "toggle". For events that must all be processed, keep a durable application log and publish its latest offset.
+
+### Request and response example
+
+Let A be a gateway and B a pump. Substitute their canonical node IDs. Restrict A's MQTT account to publishing requests and subscribing to replies. Give B's worker the opposite rights. On B allow A via `accept_to` only for `cmd/running`. Reserve the reply path for the worker.
+
+1. A subscribes to `B/reply/A/running` before publishing JSON `true` to `B/cmd/running` with QoS 1, RETAIN off and Message Expiry Interval 10 seconds. Set Response Topic to `B/reply/A/running` and Correlation Data to a unique binary request ID. Keep one request outstanding per command topic.
+2. B's worker subscribes to `B/cmd/running`. Check the expected A in `rtsk-source` and require the exact reply path above. Deduplicate by sender and request ID across retries. After checking the actual pump state, publish the result, for example `{"running":true}`, with the same Correlation Data, RETAIN off and a short expiry. B owns the reply topic, so ordinary replication delivers the result without a reverse P4 grant.
+3. A matches the reply topic and request ID. A timeout leaves the outcome unknown. Check current state before retrying with the same ID and enforce the original deadline.
+
+Applications implement this exchange. The broker does not execute commands or generate responses.

@@ -309,6 +309,33 @@ impl Transport {
             self.raw_write(b).await
         }
     }
+    async fn publish(&mut self, out: Outbound) -> ResultCode<()> {
+        use std::io::IoSlice;
+        let payload = out.payload.as_ref().as_ref();
+        let len = out.header.len() + payload.len();
+        self.state.count("tx_bytes", len as u64);
+        let mut frame = Vec::new();
+        if self.ws {
+            ws::header(&mut frame, 2, len);
+        }
+        let mut parts = &mut [
+            IoSlice::new(&frame),
+            IoSlice::new(&out.header),
+            IoSlice::new(payload),
+        ][..];
+        timeout(Duration::from_secs(60), async {
+            while !parts.is_empty() {
+                let n = self.socket.write_vectored(parts).await.map_err(|_| 0)?;
+                if n == 0 {
+                    return Err(0);
+                }
+                IoSlice::advance_slices(&mut parts, n);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| 0)?
+    }
     async fn read(&mut self) -> ResultCode<()> {
         let mut b = [0; 8192];
         let n = self.socket.read(&mut b).await.map_err(|_| 0)?;
@@ -553,9 +580,10 @@ async fn run(s: &State, io: &mut Transport, c: &mut Connection, keep: u16) -> Re
         if !s.broker.lock().unwrap().active(c) {
             return Err(0x8e);
         }
-        let outbound = s.broker.lock().unwrap().next(c, now());
-        if let Some(ref bytes) = outbound {
-            io.send(bytes).await?;
+        let outbound = s.broker.lock().unwrap().outbound(c, now());
+        let sent = outbound.is_some();
+        if let Some(out) = outbound {
+            io.publish(out).await?;
             s.count("sent", 1);
         }
         let p = tokio::select! {
@@ -564,7 +592,7 @@ async fn run(s: &State, io: &mut Transport, c: &mut Connection, keep: u16) -> Re
         _=tokio::time::sleep_until(deadline),if keep>0=>return Err(0x8d),
         packet=io.receive(true)=>packet?,
         _=wake.changed()=>continue,
-        _=tokio::task::yield_now(),if outbound.is_some()=>continue,
+        _=tokio::task::yield_now(),if sent=>continue,
         };
         deadline = Instant::now() + interval;
         let reply = match p {

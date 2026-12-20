@@ -206,8 +206,20 @@ impl Peer {
                     (Msg::Done(n, *w, *a, *f, *t), true)
                 }
             };
-            if done {
-                self.queue.pop_front();
+            if done
+                && let Some(Job::Data(_, w, _)) = self.queue.pop_front()
+                && w != 0
+            {
+                // Each stream is contiguous through its DONE. Yield at record
+                // boundaries so a large reply cannot starve another WANT.
+                let remaining = self
+                    .queue
+                    .iter()
+                    .take_while(|job| match job {
+                        Job::Data(_, id, _) | Job::End(id, ..) => *id == w,
+                    })
+                    .count();
+                self.queue.rotate_left(remaining);
             }
             self.next = n.wrapping_add(1).max(1);
             let rto = if self.srtt == 0 {
@@ -232,6 +244,32 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn simultaneous_wants_share_the_window() {
+        let (_, key) = crate::db::tests::fixture();
+        let mut p = Peer::default();
+        for w in 1..=4 {
+            for i in 1..=4 {
+                p.enqueue(crate::db::tests::rec(&key, i, &i.to_string(), 10), w);
+            }
+            p.finish(w, [1; 16], 0, 4);
+        }
+        for round in 0..4 {
+            let batch = p.poll(round * 100, 1200);
+            assert_eq!(batch.len(), 4);
+            for (i, (msg, _)) in batch.iter().enumerate() {
+                let Msg::Rec(_, want, records) = msg else {
+                    panic!("early DONE")
+                };
+                assert_eq!(*want, i as u32 + 1);
+                assert_eq!(Record::parse(&records[0]).unwrap().seq, round + 1);
+            }
+            p.acknowledged(round * 100 + 50, &[(round as u32 * 4 + 1, 4)], 4);
+        }
+        let done = p.poll(400, 1200);
+        assert_eq!(done.len(), 4);
+        assert!(done.iter().all(|(m, _)| matches!(m, Msg::Done(..))));
+    }
     #[test]
     fn window() {
         let mut p = Peer::default();

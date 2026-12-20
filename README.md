@@ -2,11 +2,13 @@
 
 A Linux state broker for servers and IoT devices. Every node keeps the latest signed values and serves local MQTT 5.0 clients. Run UDP over yggtail or Tailscale. The overlay must encrypt traffic and authenticate source addresses. Restrict MQTT to trusted local clients.
 
-[Requirements](docs/REQUIREMENTS.md) · [Protocol](docs/PROTOCOL.md) · [MQTT](docs/MQTT.md)
+[Requirements](docs/REQUIREMENTS.md) · [Protocol](docs/PROTOCOL.md) · [MQTT](docs/MQTT.md) · [Verification and limits](docs/VALIDATION.md) · [Stand](stand/README.md)
 
 ## Build
 
 Run `cargo build --release -p rtsk-node` and put `target/release/rtsk` on PATH. Run `scripts/check.sh` for local checks and add `--heavy` for simulator scenarios.
+
+Allow room for the whole network database and snapshot loading. A full 30-author replica exceeds 64 MiB even before starting an overlay. See [memory measurements](docs/VALIDATION.md#memory-and-cpu).
 
 ## Create a network
 
@@ -28,7 +30,7 @@ For locally held keys run `rtsk keygen --key node.key` on the device and give th
 
 ## Join and run
 
-On each host in a private working directory run `rtsk join pump.invite` with its own invite. Verify the network and name. Join preserves existing configs and keys. Use --config to select a different file. Remove the invite after use. Keep generated key, data, root_keys and bootstrap settings. Run `rtsk passwd` and insert its output in place of HASH in rtsk.yaml. Example additional settings for pump:
+On each host in a private working directory run `rtsk join pump.invite` with its own invite. Verify the network and name. Join preserves existing configs and keys. Use `--config FILE` to select a different file. Relative paths resolve from the working directory. Use absolute paths if you will start the broker elsewhere. Remove the invite after use. Keep generated key, data, root_keys and bootstrap settings. Run `rtsk passwd` and insert its output in place of HASH in rtsk.yaml. Example additional settings for pump:
 
 ```yaml
 listen: ["[::]:7400"]
@@ -51,25 +53,29 @@ log: {level: info, format: text}
 
 Use concrete bootstrap and advertised addresses. Omit advertise for automatic selection. MTU is the UDP payload limit (576–65000). Reserve plain_network for isolated tests. Run `rtsk check`, then `rtsk run`. Check `rtsk status` from the same directory. Logs go to stderr. Use json format for merging by timestamp with scripts/merge-logs.py. Stop with SIGINT or SIGTERM and allow 25 seconds for the snapshot. Preserve data including seq on restarts.
 
+### Verify replication
+
+Use an MQTT 5 client and an account with appropriate permissions. On pump, subscribe to `+/cmd/#` using the pump node ID in place of `+` for a single-device subscription. On gateway, grant an application user publish access to `pump/cmd/#` and publish a retained value to `pump/cmd/start`. With the rule above the pump signs its own value. Its subscribers receive `<pump-id>/cmd/start` with an `rtsk-source` user property. A publisher acknowledgement on gateway only confirms local acceptance.
+
 ## Maintain membership
 
 After each edit run `rtsk admin sign`, copy rtsk-admin/manifest.signed to one current member and run `rtsk manifest load manifest.signed` there. Check the manifest serial in each member's _node status.
 
 - To add a member repeat add-node, sign and distribute, then issue its invite with a reachable existing bootstrap and join it.
-- To revoke it remove references to its name or ID in rules, run `rtsk admin remove-node pump`, sign and distribute. Revoke overlay access too.
-- To replace a device key revoke the old identity and add the replacement with a fresh key. Recreate its rules and join into a fresh directory.
+- To revoke a device run `rtsk admin remove-node pump`, sign and distribute. Removal clears direct references to its name or ID from rules. Revoke overlay access too.
+- To replace a device key revoke the old identity and add the replacement with a fresh key. If reusing the name, archive its old keys/NAME.key offline before using --generate-key again. Recreate its rules and join into a fresh directory.
 - To rotate roots run `rtsk admin add-root` and sign with `--root rtsk-admin/root-1.key`. Distribute and verify every node has both roots. Then run `rtsk admin remove-root OLD_PUBLIC_KEY`, sign with the new root and distribute again. Re-enroll nodes that missed the first step.
 - To change overlay bring up both networks, add new addresses to manifest.yaml, sign and distribute. Update advertise, bootstrap, listen and prefer on each host and restart one at a time. Verify reachability and matching serials before removing old endpoints and retiring the old overlay.
 
-### Cross builds
+### Restore the administrator directory
 
-Install both ARM targets with rustup. Run the following for each target.
+Restore the entire backup on a private host, including the latest signed manifest. Verify the public keys with `rtsk id --key rtsk-admin/root-1.key` and compare them with the trusted roots on a member. Check the new signed serial against the largest serial reported by the nodes before distribution. Keep an offline copy of each active root until every member has installed its replacement.
+
+## Cross-build for Linux ARM64
+
+The supported Linux architectures are x86-64 and ARM64 (AArch64).
 
 ```sh
-for target in aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf; do
-    rustup target add "$target"
-    RUSTFLAGS="-C linker=rust-lld" cargo build --target "$target" -p rtsk-node
-done
+rustup target add aarch64-unknown-linux-musl
+RUSTFLAGS="-C linker=rust-lld" cargo build --release --target aarch64-unknown-linux-musl -p rtsk-core -p rtsk-node --features blake3/pure
 ```
-
-MIPS requires a matching musl sysroot and linker. Install nightly with rust-src and set CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER to the cross compiler driver. Run `cargo +nightly build -Zbuild-std=std,panic_abort --target mipsel-unknown-linux-musl -p rtsk-node`.

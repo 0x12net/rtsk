@@ -113,7 +113,7 @@ struct Session {
     rights: Rights,
     subs: Map<String, (u8, Option<u32>)>,
     dirty: Map<Topic, Delivery>,
-    pending: Map<u16, (Topic, bool)>,
+    pending: Vec<Pending>,
     will: Option<Will>,
     q2: Set<u16>,
 }
@@ -128,7 +128,7 @@ pub struct Connection {
     out: Map<Topic, u16>,
     alias_max: usize,
     next: u16,
-    q1: Vec<u8>,
+    omit_problems: bool,
 }
 impl Connection {
     pub fn resolve(&mut self, p: &mut Publish) -> Result<(), u8> {
@@ -145,8 +145,75 @@ impl Connection {
         Ok(())
     }
 }
+type Payload = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+/// The transport writes the header and shared payload as one MQTT packet.
+pub struct Outbound {
+    pub header: Vec<u8>,
+    pub payload: Payload,
+}
+
+// Only sent QoS 1 publications need snapshots. Keep connection-specific aliases
+// and remaining lifetimes out of them so a resumed connection can rebuild both.
+struct Pending {
+    topic: Topic,
+    id: u16,
+    retain: bool,
+    props: Vec<u8>,
+    value: Payload,
+    expires: u64,
+    sent: bool,
+}
+impl Pending {
+    fn size(&self) -> usize {
+        self.props.len() + self.value.as_ref().as_ref().len()
+    }
+    fn encode(&self, c: &mut Connection, now: u64, dup: bool) -> Option<Outbound> {
+        let mut props = self.props.clone();
+        if self.expires != 0 {
+            props.push(2);
+            props.extend(((self.expires - now).min(u32::MAX as u64) as u32).to_be_bytes())
+        }
+        let alias = c.out.get(&self.topic).copied();
+        let new = alias.is_none() && c.out.len() < c.alias_max;
+        if new || alias.is_some() {
+            props.push(35);
+            props.extend(alias.unwrap_or(c.out.len() as u16 + 1).to_be_bytes())
+        }
+        let mut b = vec![];
+        if alias.is_some() {
+            field(&mut b, &[])
+        } else {
+            field(
+                &mut b,
+                format!("{}/{}", hex(&self.topic.0), self.topic.1).as_bytes(),
+            )
+        }
+        if self.id != 0 {
+            b.extend(self.id.to_be_bytes())
+        }
+        var(&mut b, props.len());
+        b.extend(props);
+        let len = self.value.as_ref().as_ref().len();
+        let mut header =
+            vec![48 | (dup as u8) << 3 | ((self.id != 0) as u8) << 1 | self.retain as u8];
+        var(&mut header, b.len() + len);
+        if header.len() + b.len() + len > c.max {
+            return None;
+        }
+        header.extend(b);
+        if new {
+            c.out.insert(self.topic.clone(), c.out.len() as u16 + 1);
+        }
+        Some(Outbound {
+            header,
+            payload: self.value.clone(),
+        })
+    }
+}
+
 pub struct Record {
-    pub value: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    pub value: Payload,
     pub props: Vec<u8>,
     pub retain: bool,
     pub expires: u64,
@@ -189,6 +256,8 @@ impl Broker {
             }
         }
         for s in self.sessions.values_mut() {
+            s.pending
+                .retain(|p| self.names.values().any(|id| *id == p.topic.0));
             s.dirty.retain(|k, d| {
                 if d.local {
                     self.local.contains_key(k)
@@ -269,13 +338,9 @@ impl Broker {
         }
         let present = self.sessions.contains_key(&key);
         let s = self.sessions.entry(key.clone()).or_default();
-        // Sessions resume current values with fresh packet identifiers.
         s.will = None;
-        for (_, (topic, local)) in std::mem::take(&mut s.pending) {
-            s.dirty.entry(topic).or_insert(Delivery {
-                replay: false,
-                local,
-            });
+        for p in &mut s.pending {
+            p.sent = false;
         }
         s.online = token;
         s.rights = rights;
@@ -283,6 +348,7 @@ impl Broker {
             Connection {
                 token,
                 key,
+                omit_problems: c.props.omit_problems,
                 expiry: c.props.expiry.unwrap_or(0),
                 receive: c.props.receive.unwrap_or(256).min(256) as usize,
                 max: c.props.max.unwrap_or(u32::MAX) as usize,
@@ -395,6 +461,7 @@ impl Broker {
         if p.value.len() > 1048576 || p.props.tlv.len() > 1024 {
             return Err(0x95);
         }
+        p.check_payload()?;
         let (a, path) = p.topic.split_once('/').ok_or(0x90)?;
         let target = resolve(a, &self.names).ok_or(0x90)?;
         if path.starts_with('_')
@@ -423,29 +490,36 @@ impl Broker {
             } else {
                 None
             }
-        } else if p.flags & 14 == 10 {
-            c.q1.get(p.id as usize).copied().filter(|v| *v != 255)
         } else {
             None
         }
     }
     pub fn finish(&mut self, c: &mut Connection, p: &Publish, code: u8) -> Vec<u8> {
-        match p.flags & 6 {
-            2 => {
-                if c.q1.len() <= p.id as usize {
-                    c.q1.resize(p.id as usize + 1, 255)
-                }
-                c.q1[p.id as usize] = code;
-                ack(64, p.id, &[code])
-            }
+        let header = match p.flags & 6 {
+            2 => 64,
             4 => {
                 if code < 128 && self.active(c) {
                     self.sessions.get_mut(&c.key).unwrap().q2.insert(p.id);
                 }
-                ack(80, p.id, &[code])
+                80
             }
-            _ => vec![],
+            _ => return vec![],
+        };
+        let reason = match code {
+            0x87 => "Publication not authorized",
+            0x90 => "Invalid topic or unknown target",
+            0x95 => "Payload or properties too large",
+            0x97 => "Quota exceeded",
+            0x99 => "Payload is not UTF-8",
+            _ => "",
+        };
+        // These short strings keep both MQTT length fields within one byte.
+        if c.omit_problems || reason.is_empty() || 9 + reason.len() > c.max {
+            return ack(header, p.id, &[code]);
         }
+        let mut props = vec![code, (3 + reason.len()) as u8, 31];
+        field(&mut props, reason.as_bytes());
+        ack(header, p.id, &props)
     }
     fn subscribe(&mut self, c: &Connection, f: String, opt: u8, sub: Option<u32>) -> u8 {
         if f.starts_with("$share/") {
@@ -527,7 +601,7 @@ impl Broker {
                 let s = self.sessions.get_mut(&c.key).unwrap();
                 match h {
                     64 => {
-                        s.pending.remove(&id);
+                        s.pending.retain(|p| p.id != id || !p.sent);
                         Ok(vec![])
                     }
                     98 => Ok(ack(112, id, &[if s.q2.remove(&id) { 0 } else { 146 }])),
@@ -538,11 +612,31 @@ impl Broker {
         }
     }
     pub fn next(&mut self, c: &mut Connection, now: u64) -> Option<Vec<u8>> {
+        let mut out = self.outbound(c, now)?;
+        out.header.extend_from_slice(out.payload.as_ref().as_ref());
+        Some(out.header)
+    }
+    pub fn outbound(&mut self, c: &mut Connection, now: u64) -> Option<Outbound> {
         if !self.active(c) {
             return None;
         }
         let s = self.sessions.get_mut(&c.key)?;
-        while s.pending.len() < c.receive {
+        // Sent packets form a prefix. A resumed connection may have a smaller window.
+        let i = s.pending.partition_point(|p| p.sent);
+        if i >= c.receive {
+            return None;
+        }
+        while let Some(p) = s.pending.get_mut(i) {
+            if (p.expires == 0 || p.expires > now)
+                && allowed(&s.rights.subscribe, &p.topic, &self.names)
+                && let Some(out) = p.encode(c, now, true)
+            {
+                p.sent = true;
+                return Some(out);
+            }
+            s.pending.remove(i);
+        }
+        loop {
             let (t, Delivery { replay, local }) = s.dirty.pop_first()?;
             let Some(r) = (if local {
                 self.local.get(&t)
@@ -573,47 +667,41 @@ impl Broker {
                 }
             }
             let Some(q) = qos else { continue };
-            if r.expires != 0 {
-                props.push(2);
-                props.extend(((r.expires - now).min(u32::MAX as u64) as u32).to_be_bytes())
-            }
-            let mut b = vec![];
-            let alias = c.out.get(&t).copied();
-            let new = alias.is_none() && c.out.len() < c.alias_max;
-            if new || alias.is_some() {
-                props.push(35);
-                props.extend(alias.unwrap_or(c.out.len() as u16 + 1).to_be_bytes())
-            }
-            if alias.is_some() {
-                field(&mut b, &[])
-            } else {
-                field(&mut b, format!("{}/{}", hex(&t.0), t.1).as_bytes())
-            }
-            if q > 0 {
+            let id = if q > 0 {
                 loop {
                     c.next = c.next.wrapping_add(1);
-                    if c.next != 0 && !s.pending.contains_key(&c.next) {
-                        break;
+                    if c.next != 0 && !s.pending.iter().any(|p| p.id == c.next) {
+                        break c.next;
                     }
                 }
-                b.extend(c.next.to_be_bytes())
+            } else {
+                0
+            };
+            let p = Pending {
+                topic: t,
+                id,
+                retain,
+                props,
+                value: r.value.clone(),
+                expires: r.expires,
+                sent: true,
+            };
+            // Bound older versions pinned by a slow subscriber to one packet budget.
+            if q > 0
+                && !s.pending.is_empty()
+                && s.pending.iter().map(Pending::size).sum::<usize>() + p.size() > crate::MAX_PACKET
+            {
+                s.dirty.insert(p.topic, Delivery { replay, local });
+                return None;
             }
-            var(&mut b, props.len());
-            b.extend(props);
-            b.extend_from_slice(r.value.as_ref().as_ref());
-            let bytes = packet(48 | q << 1 | retain as u8, &b);
-            if bytes.len() > c.max {
+            let Some(out) = p.encode(c, now, false) else {
                 continue;
-            }
-            if new {
-                c.out.insert(t.clone(), c.out.len() as u16 + 1);
-            }
+            };
             if q > 0 {
-                s.pending.insert(c.next, (t, local));
+                s.pending.push(p);
             }
-            return Some(bytes);
+            return Some(out);
         }
-        None
     }
 }
 #[cfg(test)]
@@ -711,6 +799,19 @@ mod tests {
         assert_eq!(b.subscribe(&c, "+/bad/#/x".into(), 0, None), 0x8f);
     }
     #[test]
+    fn problem_information_opt_out() {
+        let (mut b, _) = fixture();
+        let mut request = connect("another");
+        request.props = properties(&[23, 0], &[23]).unwrap();
+        let (mut c, _) = b.open(&request, Rights::default(), 2, 10);
+        let mut p = publication("gw/valve");
+        p.flags = 4;
+        p.props.utf8 = true;
+        p.value = vec![255];
+        assert_eq!(b.route(&c, &p), Err(0x99));
+        assert_eq!(b.finish(&mut c, &p, 0x99), [80, 3, 0, 1, 0x99]);
+    }
+    #[test]
     fn aliases_and_reasons() {
         let (mut b, mut c) = fixture();
         let mut p = publication("gw/valve");
@@ -725,9 +826,14 @@ mod tests {
         p.props.tlv.clear();
         b.sessions.get_mut(&c.key).unwrap().rights.publish = Some(vec![]);
         assert_eq!(b.route(&c, &p), Err(0x87));
+        let detailed = b.finish(&mut c, &p, 0x97);
+        assert!(detailed.ends_with(b"Quota exceeded"));
+        assert!(matches!(decode(64, &detailed[2..]), Ok(Packet::Ack(64, 1))));
+        c.max = detailed.len() - 1;
         assert_eq!(b.finish(&mut c, &p, 0x97), [64, 3, 0, 1, 0x97]);
         p.flags |= 8;
-        assert_eq!(b.duplicate(&c, &p), Some(0x97));
+        // A QoS 1 packet identifier is reusable after PUBACK, even with DUP.
+        assert_eq!(b.duplicate(&c, &p), None);
         p.flags = 4;
         assert_eq!(b.finish(&mut c, &p, 0), [80, 3, 0, 1, 0]);
         assert_eq!(b.duplicate(&c, &p), Some(0));

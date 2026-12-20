@@ -40,8 +40,9 @@ pub struct Config {
     pub prefer: Vec<String>,
     #[serde(default = "mtu")]
     pub mtu: usize,
-    #[serde(default)]
-    pub plain_network: bool,
+    /// Removed: every datagram is authenticated; named only to refuse it.
+    #[serde(default, deserialize_with = "present")]
+    plain_network: bool,
     #[serde(default = "period", deserialize_with = "duration")]
     pub snapshot_period: Duration,
     #[serde(default)]
@@ -74,6 +75,11 @@ fn duration<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Duration, D::Error
     n.filter(|n| *n > 0 && *n <= u32::MAX as u64)
         .map(Duration::from_secs)
         .ok_or_else(|| serde::de::Error::custom("expected positive duration in s, m or h"))
+}
+/// True for any value, null included: naming the setting is enough.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(d)?;
+    Ok(true)
 }
 fn network(c: &str) -> Option<(IpAddr, u8)> {
     let (ip, bits) = c.split_once('/')?;
@@ -146,6 +152,12 @@ fn parse(bytes: &[u8]) -> Result<Config, String> {
     }
     let c: Config = serde_path_to_error::deserialize(yaml_serde::Deserializer::from_slice(bytes))
         .map_err(|e| e.to_string())?;
+    if c.plain_network {
+        return Err(
+            "plain_network was removed: rtsk authenticates every datagram, remove the setting"
+                .into(),
+        );
+    }
     if !(1..=8).contains(&c.root_keys.len()) || c.root_keys.iter().any(|s| unhex::<32>(s).is_err())
     {
         return Err("invalid root_keys".into());
@@ -206,9 +218,13 @@ mod tests {
             "prefer: [bad]",
             "snapshot_period: 2d",
             "log: {format: XML}",
+            "plain_network: false",
+            "plain_network:",
         ] {
             assert!(parse(format!("{good}{bad}").as_bytes()).is_err(), "{bad}");
         }
+        let removed = parse(format!("{good}plain_network: true\n").as_bytes());
+        assert!(removed.is_err_and(|e| e.starts_with("plain_network was removed")));
         assert!(matches("fd00::12".parse().unwrap(), "fd00::/8"));
     }
     proptest::proptest! {#[test]fn arbitrary(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..4096)){let _=parse(&bytes);}}

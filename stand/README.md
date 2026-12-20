@@ -9,6 +9,7 @@ python3 stand/scenario.py delivery --nodes 3 --samples 1
 python3 stand/scenario.py delivery --loss 5 --samples 40
 python3 stand/scenario.py revoke --loss 5
 python3 stand/scenario.py restart
+python3 stand/scenario.py spoof
 cargo test --release -p rtsk-sim mixed_load_hour -- --ignored
 python3 stand/scenario.py delivery --overlay
 ```
@@ -26,7 +27,10 @@ The default is 30 network namespaces behind a bridge. Each has its own localhost
 | rotate | Distribute both root transitions and verify each serial within 10 s. |
 | addrchange | Change the last broker address in plain mode, restart and publish. |
 | lte | Delay 100–500 ms, loss 3%, 1 Mbit/s and a 60 s interruption. |
+| spoof | Five members by default and an attacker namespace without a node on the same bridge. Capture datagrams between members on the bridge. Send every member but node 1, the control, forgeries of every type with a member's address and ID and a wrong MAC, a wrong version and a truncated header, every type under an unknown ID from the attacker's address, and every captured datagram addressed to it from its original source and from the attacker. Repeat during the pilot load, then kill the last node, restart it from a snapshot taken after the capture and attack once more. Require each node's drop counters (`mac`, `replay`, `member`, `format`, `version`) to rise by exactly the datagrams it was sent and the control's not at all, 99% remote latency ≤100 ms, summaries and marks equal to the control's, unchanged values replayed to new subscribers and no datagram to the attacker's address. Lossless only: a replay of a datagram lost on the way would be its first delivery. |
 | weak | Load nearly 4 MiB per author. Bound the last cgroup to 20% CPU and 64 MiB (provisional, override bytes with MEMORY_MAX). This limit cannot hold 120 MiB of values. |
+
+The spoof attacker sends raw IPv4 packets with any source address from its namespace, and the capture reads a packet socket in the bridge namespace; both need only the capabilities of the stand's user namespace. Node status does not list routes. A replay is dropped before it can move a route, so the exact `replay` count shows that none moved, and a route moved to the attacker would bring it datagrams.
 
 Use `stand/stand.py --run DIR status --json` while running. Logs and timestamps survive cleanup. Use `stand/stand.py --run DIR exec 1 -- python3 stand/clients/paho.py` or `... -- sh stand/clients/mosquitto.sh` for optional external MQTT probes. These require paho-mqtt v2 or mosquitto_sub respectively. The Rust probe has no external dependencies. `stand/stand.py --help` lists manual commands for fault injection.
 

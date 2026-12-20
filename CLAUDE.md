@@ -1,9 +1,9 @@
 # rtsk - agent rules
 
 rtsk (from Ratatoskr) is a state broker for a closed network of servers and
-IoT devices on top of an authenticated, encrypted overlay: every node keeps a
-full copy of a small key-value base (MQTT topics) of Ed25519-signed records,
-spread over UDP by direct push from the author and anti-entropy by
+IoT devices: every node keeps a full copy of a small key-value base (MQTT
+topics) of Ed25519-signed records, spread over UDP datagrams authenticated
+by pair MACs, by direct push from the author and anti-entropy by
 per-author sequence numbers; members, names and rights come from a
 root-signed manifest; applications talk MQTT 5.0 to their own node. Linux
 only. Also follow `CLAUDE.local.md` if present.
@@ -22,9 +22,10 @@ only. Also follow `CLAUDE.local.md` if present.
 - **Core without I/O** (`rtsk-core`, `rtsk-mqtt`): no sockets, clocks,
   timers, disk or own randomness; everything comes in as events with the
   current time. The simulator (`rtsk-sim`) depends on it.
-- **Trust model:** root keys are trusted; the overlay authenticates the
-  source address of a packet; members and everything else are in scope
-  (a member is limited by quotas and `accept_to`, not trusted).
+- **Trust model:** root keys are trusted; every datagram carries a MAC
+  under the sender-receiver pair key, so the source address proves nothing
+  and the overlay only adds confidentiality; members and everything else
+  are in scope (a member is limited by quotas and `accept_to`, not trusted).
 - **English only** in tracked files: code, comments, tests, CLI and log
   text, docs, commit messages. Files git ignores are not checked. The lint
   enforces it. The owner's Russian copy of `docs/` lives in `.local/docs/`

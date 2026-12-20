@@ -38,7 +38,10 @@ pub const WANT_PARALLEL: usize = 4;
 pub const WANT_TIMEOUT: u64 = 10000;
 pub const ADDR_RETRY: u64 = 60000;
 pub const ADDR_CHECK: u64 = 30000;
-pub const MANIFEST_REPLY: u64 = 60000;
+/// Least interval between empty HELLO replies to one address.
+pub const HELLO_REPLY: u64 = 60000;
+/// Counters below the highest one a peer's datagrams may arrive late by.
+pub const REPLAY_WINDOW: u64 = 2048;
 pub const SEQ_BLOCK: u64 = 1024;
 pub const START_WAIT: u64 = 5000;
 pub const GC_PERIOD: u64 = 10000;

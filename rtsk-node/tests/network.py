@@ -151,7 +151,7 @@ def run(children):
         cfg = Path(name, 'rtsk.yaml')
         terminal('join', f'{name}.invite', '--config', str(cfg))
         with cfg.open('a') as file:
-            file.write(f"\nplain_network: true\nlisten: ['{addr}']\n"
+            file.write(f"\nlisten: ['{addr}']\n"
                        f"mqtt:\n  listen: ['127.0.0.1:{port}']\n  ws: []\n"
                        f"  users: [{{name: u, hash: '{password}'}}]\n")
         cli('check', '--config', str(cfg))

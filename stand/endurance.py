@@ -130,7 +130,7 @@ def run(args, out, binary):
                  '--bootstrap', udp[0], '--log2n', '12')
         terminal(binary, password, 'join', name + '.invite', '--config', cfg)
         with open(cfg, 'a') as f:
-            f.write(f"\nplain_network: true\nlisten: ['{addr}']\nsnapshot_period: {args.snapshot}s\n"
+            f.write(f"\nlisten: ['{addr}']\nsnapshot_period: {args.snapshot}s\n"
                     f"mqtt:\n  listen: ['127.0.0.1:{port}']\n  ws: []\n"
                     f"  users: [{{name: u, hash: '{hashed}'}}]\n")
     nodes, clients = {}, {}

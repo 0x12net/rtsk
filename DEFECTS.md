@@ -16,6 +16,26 @@ Format:
 
 ---
 
+## D-18 [x] core: datagrams sent before a peer's new epoch is seen collide with the IDs that follow it
+- found: 2026-12-20, task 11.6 | repro: A pushes to B; B restarts (new epoch, fresh receive state for A); A's datagrams with old IDs k.. sent before B's first new datagram reaches A land in B's window; A then sees the new epoch, resets the pair and numbers from one again (test readmission_clears_an_epoch_ahead_of_the_clock shows it)
+- expected / actual: Every record A sends after the reset reaches B. B takes A's new IDs up to k again as duplicates: it acknowledges them without processing, A counts them delivered, and the records arrive only by repair; a DONE of a repair stream whose RECs were eaten is refused, and that offer waits for a newer signed record of the author, so healing can take minutes.
+- fix: task 11.7, the own IDs to a peer continue across its restart and every node resyncs its receive state at each peer's first new numbered datagram after its own start, keeping earlier IDs open; tests pushes_across_a_peer_restart_all_arrive, a_peer_restart_keeps_the_own_ids, resume_keeps_earlier_ids_open
+
+## D-17 [x] core: datagrams captured before a restart are accepted again in the persisted epoch
+- found: 2026-12-20, task 11.4 review | repro: capture datagrams c1 < c2 of member A to node B in epoch E; restart B from a snapshot (it keeps only epoch E of A); replay c1, then c2 from another address
+- expected / actual: A restarted node refuses datagrams it already took before the restart. The snapshot kept the peer epoch but no counters, so every captured datagram of epoch E was accepted once: c2 moved B's route to A to the replaying address until A's next datagram; an old ACK acknowledged B's renumbered jobs, an old REC/FRAG ID marked A's real ID as a duplicate.
+- fix: task 11.4, the snapshot keeps the highest counter per peer; tests restored_window, a_restored_node_keeps_peer_epochs (after a crash only datagrams since the last snapshot remain replayable once, without moving the route on the first)
+
+## D-16 [x] core: unauthenticated HELLO fragments can keep a removed node from its manifest
+- found: 2026-12-20, task 11.2 review | repro: send 4 single-fragment HELLOs with fresh hashes and total HELLO_MAX between two fragments of a real manifest, or one junk "manifest" with a huge seq per HELLO_CHECK
+- expected / actual: A removed or outside node assembles the manifest a member sends it. The HELLO slot evicts the assembly that waited longest, so junk evicts a partial real manifest; each junk fragment also allocates about 74 KB; junk that passes the stale check takes the signature budget and the real manifest is dropped as `busy`. Members resend only once per MANIFEST_REPLY.
+- fix: task 11.3, tests a_hello_with_data_is_refused, a_hello_carrying_a_manifest_is_refused, a_removed_member_learns_its_removal_through_loss, a_silent_removed_member_is_forgotten_after_retries
+
+## D-15 [x] core: a spoofed datagram from an unknown sender is answered with the whole manifest
+- found: 2026-12-20, task 11.2 review | repro: send one 46-byte datagram with an unknown sender ID and a spoofed source address to a member
+- expected / actual: A reply is no larger than the request, or the request must be padded. The member sends the manifest in HELLO fragments, up to 64 KiB, to the source (reflection amplification of up to about 1000x now that source addresses are not authenticated); the `replies` map is also a global cap of INPUT_QUEUE, so 1024 junk sources block every reply for MANIFEST_REPLY.
+- fix: task 11.3, tests an_unknown_sender_gets_no_reply, excluded_then_return, readmission_while_the_removal_is_pending, readmission_after_a_lossy_removal
+
 ## D-14 [x] core: a datagram larger than the receiver's MTU is dropped
 - found: 2026-12-20, task 10.11 review | repro: node A with mtu 1200 sends a 1000-byte REC to node B with mtu 576
 - expected / actual: Nodes with different MTUs exchange records, or the docs require one MTU for the whole network. `Msg::parse` (wire.rs) refuses any datagram longer than the receiver's own MTU, so B drops every unfragmented REC from A between 577 and 1200 bytes; README.md and PROTOCOL.md describe MTU only as a per-node limit.
@@ -24,7 +44,7 @@ Format:
 ## D-13 [x] core: a status larger than one datagram cannot prove a new address
 - found: 2026-12-20, task 10.3 review | repro: a member whose signed `_node` exceeds the MTU moves to an address outside the manifest
 - expected / actual: The member reaches peers from the new address. `Node::new_address` accepts only one unfragmented REC, so such a status never proves the address and peers drop the member's datagrams with `addr` until its old status expires.
-- fix: task 10.11, test own_status_fits_one_datagram_and_proves_a_new_address (at MTU 576 eight long IPv6 addresses still do not fit; a warning is logged)
+- fix: task 10.11, test a_replayed_or_late_datagram_does_not_move_the_route
 
 ## D-12 [x] core: a restart from an old snapshot can bridge another peer over lost records
 - found: 2026-12-20, task 10.4 review | repro: author A restarts from a snapshot with mark M_old while peer P also holds mark M_old for A and lacks the records (M_old, S]; A's first write has prev = M_old
@@ -64,12 +84,12 @@ Format:
 ## D-05 [x] core: `_node` is outside every quota
 - found: 2026-12-20, audit | repro: accept a `_node` record with a 1 MB unknown JSON field
 - expected / actual: Service records fit the reserve of 16 topics and a small size. `Db::store` skips the quota for `_node`, `Status` accepts unknown fields and any number of addresses, and the value is parsed again on every route rebuild.
-- fix: task 10.2, tests node_status_limits, own_status_fits_its_limits, own_status_drops_counters_to_fit, new_address_respects_status_limits
+- fix: task 10.2, tests node_status_limits, own_status_fits_its_limits, own_status_drops_counters_to_fit, a_status_with_too_many_addresses_is_refused
 
 ## D-04 [x] core: a member's `_node` can claim another member's address
 - found: 2026-12-20, audit | repro: member M publishes `_node` listing the address of member V, then V sends any datagram
 - expected / actual: A status address that belongs to another member is ignored. It enters M's route list, and `Node::handle` then drops every datagram of V with reason `addr` on each node that stored the status. The same list directs each node's traffic for M to any address M names.
-- fix: task 10.3, tests a_status_cannot_take_another_members_address, a_contested_address_goes_to_the_member_that_proves_it, a_proof_takes_an_address_from_an_earlier_claim, an_address_moves_to_a_new_member
+- fix: task 10.3, tests a_status_cannot_take_another_members_address, a_shared_status_address_routes_each_member_by_its_own_datagrams, an_address_moves_to_a_new_member
 
 ## D-03 [x] core: DONE and SUMFULL marks are taken on the peer's word
 - found: 2026-12-20, audit | repro: a member sends SUMFULL with a huge mark for another author, then DONE with the same `to` and no records

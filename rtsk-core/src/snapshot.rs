@@ -18,6 +18,7 @@ pub struct Snapshot {
     marks: BTreeMap<Id, u64>,
     records: Vec<(Arc<[u8]>, Option<u64>)>,
     applied: BTreeMap<Topic, u64>,
+    epochs: Vec<(Id, (u32, u64))>,
 }
 impl Snapshot {
     pub fn encode(&self, mut sink: impl Sink) -> io::Result<()> {
@@ -46,6 +47,12 @@ impl Snapshot {
             put(&(p.len() as u16).to_be_bytes())?;
             put(p.as_bytes())?;
             put(&s.to_be_bytes())?;
+        }
+        put(&(self.epochs.len() as u32).to_be_bytes())?;
+        for (a, (e, c)) in &self.epochs {
+            put(a)?;
+            put(&e.to_be_bytes())?;
+            put(&c.to_be_bytes())?;
         }
         sink.write_all(hash.finalize().as_bytes())
     }
@@ -103,6 +110,11 @@ impl Db {
             marks: self.marks.clone(),
             records,
             applied: self.applied.clone(),
+            // Only current members: the list stays within the manifest.
+            epochs: (self.epochs.iter())
+                .filter(|(a, _)| self.members.contains_key(*a) && **a != self.own)
+                .map(|(a, e)| (*a, *e))
+                .collect(),
         }
     }
     pub fn snapshot(&self) -> Vec<u8> {
@@ -179,6 +191,20 @@ impl Db {
                 *x = (*x).max(s)
             }
         }
+        let n = r.int()?;
+        if n > 250 {
+            return Err("format");
+        }
+        for _ in 0..n {
+            let a = r.array()?;
+            let e = u32::from_be_bytes(r.array()?);
+            let c = u64::from_be_bytes(r.array()?);
+            // Kept also while excluded: the node still takes manifests
+            // from members and needs their replay state.
+            if d.members.contains_key(&a) && a != own {
+                d.epochs.insert(a, (e, c));
+            }
+        }
         r.finish()?;
         Ok(d)
     }
@@ -208,14 +234,39 @@ mod tests {
         d.accept(rec(&k, 1, "a", 10), 1).unwrap();
         d.accept(rec(&k, 2, "a", 4), 1).unwrap();
         d.applied.insert((d.own, "b".into()), 4);
+        // An outsider's epoch and the own one are not kept; a member's
+        // survives (node_tests: a_restored_node_keeps_peer_epochs).
+        d.epochs.insert([7; 16], (5, 1));
+        d.epochs.insert(d.own, (6, 1));
         let mut b = d.snapshot();
         let mut copy = Db::restore(d.own, &b, &d.manifest.root_keys).unwrap();
+        assert!(copy.epochs.is_empty());
         assert_eq!(b, copy.snapshot());
         copy.initialize_seq(0, 1);
         assert_eq!(copy.next, 3);
         assert_eq!(copy.reserve(), Ok(1027));
         b[4] ^= 1;
         assert!(Db::restore(d.own, &b, &d.manifest.root_keys).is_err());
+        // Peer epochs are counted entries id:16 epoch:4 counter:8 before the
+        // checksum.
+        b[4] ^= 1;
+        let end = b.len() - 32;
+        assert_eq!(b[end - 4..end], [0; 4]);
+        let mut more = b[..end - 4].to_vec();
+        more.extend(1u32.to_be_bytes());
+        more.extend([7; 16]);
+        more.extend(9u32.to_be_bytes());
+        more.extend(3u64.to_be_bytes());
+        more.extend(blake3::hash(&more).as_bytes());
+        let copy = Db::restore(d.own, &more, &d.manifest.root_keys).unwrap();
+        assert!(copy.epochs.is_empty());
+        let mut many = b[..end - 4].to_vec();
+        many.extend(251u32.to_be_bytes());
+        many.extend(blake3::hash(&many).as_bytes());
+        assert_eq!(
+            Db::restore(d.own, &many, &d.manifest.root_keys).err(),
+            Some("format")
+        );
     }
     #[test]
     fn frozen_view_and_stream_boundaries() {

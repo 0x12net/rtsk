@@ -1,6 +1,6 @@
 //! Simulator random number generator.
 //!
-//! Packet loss, jitter, duplicates and node epochs derive from one seed.
+//! Packet loss, jitter and duplicates derive from one seed.
 
 use crate::Time;
 

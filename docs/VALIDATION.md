@@ -4,9 +4,19 @@ Use `scripts/check.sh --heavy` for formatting, lint, clippy, workspace tests and
 
 The workspace checks include the release simulator scenarios. A separate release diagnostic measures a full replica. The Linux ARM64 build produced a static ELF binary. It has not been run on ARM64 hardware.
 
-## Delivery in the first overlay configuration
+## Delivery on the plain bridge
 
-With 30 nodes and no injected loss, all 2610 remote deliveries met the 100 ms deadline (C2). With 5% loss, all 90 records reached every subscriber within six seconds of publication (C1).
+The stand ran 30 nodes behind a bridge without an overlay, with link delay from 1 to 20 ms. Without injected loss all 2610 remote deliveries met the 100 ms deadline (C2). With 5% independent loss all 1200 publications reached all 30 subscribers within six seconds (C1).
+
+## Forged and replayed datagrams
+
+The stand `spoof` scenario attacks from a namespace on the same bridge that is not a member. Node 1 is the control and receives nothing from the attacker. Every other node receives in each round forgeries of all eight types with the address and ID of up to four members and a wrong MAC: a REC carrying a genuine signed record of another member, an ACK with credit 0, SUMFULL with maximal marks, WANT, DONE, FRAG, SUM and a HELLO with a body. Each such source also sends a wrong version and a truncated header. From the attacker's own address it gets every type under an unknown ID, and every captured datagram addressed to it from its original source and from the attacker. The attack repeats every three seconds during the pilot load. The last node is then killed, restarted from a snapshot taken after the capture and attacked once more.
+
+| Members | Captured | Datagrams per round | Rounds under load | Remote receipts within 100 ms |
+|---:|---:|---:|---:|---:|
+| 30 | 3480 | 8149 | 12 | 10440/10440 |
+
+In this run every node's `mac`, `replay`, `member`, `format` and `version` drop counters rose by exactly the datagrams of each kind it was sent, under load and after the restart, and the control's did not rise. Summaries and author marks matched the control's, record counts matched, new subscribers on every node received exactly the published values, and no datagram reached the attacker's address. A replay is dropped before it can move a route; the status does not list routes.
 
 ## Memory and CPU
 
@@ -29,15 +39,15 @@ Simulator latency uses virtual time. The subscriber boundary there is the core's
 
 | Target | Test and observation |
 |---|---|
-| C1 | At 5% independent loss, all publications reached every node within 6 s in simulation (300/300), on the plain stand (1200/1200) and in the first overlay configuration (90/90). The second configuration (native TUN) reached 89/90 within the deadline. The late remote receipt took 10.039 s. |
-| C2 | Without injected loss, 8700/8700 simulated receipts met 100 ms. On the 30-node stand, 2607/2610 met the deadline on the plain network and 2610/2610 on each overlay. The maximum in the second configuration was 32.078 ms. |
+| C1 | At 5% independent loss, all publications reached every node within 6 s in simulation (300/300) and on the plain 30-node stand (1200/1200). The overlay configurations were measured without datagram authentication: the first reached 90/90, the second (native TUN) 89/90 with a late remote receipt of 10.039 s. |
+| C2 | Without injected loss, 8700/8700 simulated receipts met 100 ms. On the plain 30-node stand 2610/2610 met the deadline, and 10440/10440 during the 30-node spoof attack. The overlay configurations, measured without datagram authentication, met 2610/2610 each. |
 | C3 | After a ten-minute partition on the 20-node overlay stand, application data converged in 51.768 s and the stand verified matching summaries within 60 s. |
 | C4 | Simulator covered current, old and missing state. Stand restart and old snapshot checks passed on three nodes in plain and overlay modes. |
 | C5 | A new empty node received 30 × 4 MiB in simulation. On a 10 Mbit/s link an invited node received 120 values of 1048400 bytes each from 30 restored donors in 115.407 s with payload verification. |
 | C6 | Retained replay on restart passed in the simulator and on the three-node stand within 10 s. Isolated replay took 0.826 s. |
 | C7 | Provisional limits and separate process measurements above. Device-budget qualification is outside acceptance. |
-| C8 | Paired-core, randomized unknown endpoint and simulator tests check unchanged state. The namespace forwarding ACL test passed. C8 is outside acceptance. Live receive-side peer/source binding was not verified. |
-| C9 | Simulator applied revocation at 30 nodes with 5% loss within 10 s and tested readmission. The plain 30-node trial with 5% loss applied the new serial in 331 ms. The next value reached all 29 remaining subscribers and stayed off the revoked node. Three-node overlay propagation took 136 ms. |
+| C8 | Core tests check a flipped bit, a wrong pair, replay, reordering, old epochs, unknown senders and HELLO with a body, and that a forged datagram from a member's address and a replayed one from another address change nothing and move no route; property tests fuzz the parser and forged datagrams of every type. The stand spoof scenario passed on 30 nodes (above). |
+| C9 | Simulator applied revocation at 30 nodes with 5% loss within 10 s and tested readmission. The plain 30-node trial with 5% loss applied the new serial in 289 ms. The next value reached all 29 remaining subscribers and stayed off the revoked node. Three-node overlay propagation took 136 ms. |
 | C10 | The C5 entrant published after synchronization. Two live MQTT observers confirmed its first value. Existing peers needed only a manifest update. |
 | C11 | Simulator covered four days offline, ordinary expiry and an expired tombstone after loss of the author's snapshot. |
 

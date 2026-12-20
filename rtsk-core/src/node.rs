@@ -4,7 +4,8 @@ use crate::{
     db::{Db, Status},
     frag::Assemblies,
     id::*,
-    peer::Peer,
+    pair::Keys,
+    peer::{Peer, Window},
     record::*,
     wire::*,
 };
@@ -55,12 +56,42 @@ pub struct Node {
     cfg: Config,
     peers: BTreeMap<Id, Peer>,
     assemblies: Assemblies,
-    hints: BTreeMap<Id, SocketAddr>,
+    /// Pair keys with the members of the installed manifest.
+    keys: Keys,
+    /// Own datagram counter per peer within the own epoch, never reset.
+    counters: BTreeMap<Id, u64>,
+    /// Replay protection per peer; kept when the peer state is reset. The
+    /// highest epochs and counters also live in `db.epochs` for the
+    /// snapshot.
+    windows: BTreeMap<Id, Window>,
+    /// The source of each member's last datagram that raised its counter.
+    learned: BTreeMap<Id, SocketAddr>,
+    /// A configured bootstrap address that answered as a member with no
+    /// route, until the time given or until the member is routed: it is
+    /// only ever probed. A spoofed HELLO can name the wrong member, so an
+    /// unanswered hint expires and never stops greeting the address.
+    hints: BTreeMap<Id, (SocketAddr, u64)>,
+    /// Members removed by the installed manifest that still get it under
+    /// the old pair key, at their last route, until it is acknowledged or
+    /// RETRIES run out; then their key and peer state go.
+    leaving: BTreeMap<Id, SocketAddr>,
+    /// Leaving members whose removal went again after a restart: once
+    /// only, so that a removed member cannot keep its leaving state open.
+    renewed: BTreeSet<Id>,
+    /// Where the own datagram IDs continue, with the peer's epoch then, for
+    /// each removed member (or each member while this node is excluded): the
+    /// own IDs to a peer never restart within the own epoch. One small
+    /// entry per member ever removed.
+    next_ids: BTreeMap<Id, (u32, Option<u32>)>,
+    /// Peers whose next new numbered datagram restarts the receive state:
+    /// this node started, returned or got the member back, and the peer's
+    /// IDs continue where they were.
+    resync: BTreeSet<Id>,
     routes: BTreeMap<Id, Vec<SocketAddr>>,
-    bad: BTreeMap<SocketAddr, u64>,
+    /// Addresses that failed for one member, until the time given.
+    bad: BTreeMap<(Id, SocketAddr), u64>,
+    /// Addresses answered with an empty HELLO, until the time given.
     replies: BTreeMap<SocketAddr, u64>,
-    /// The member whose datagram last passed the address checks per source.
-    seen: BTreeMap<SocketAddr, Id>,
     start: u64,
     now: u64,
     node_due: u64,
@@ -157,7 +188,8 @@ impl Node {
             input_free: INPUT_QUEUE,
             w0: db.mark(own),
             db,
-            seed: cfg.epoch,
+            // Nodes started in the same second must not share the jitter.
+            seed: cfg.epoch ^ u32::from_be_bytes(own[..4].try_into().unwrap()),
             cfg,
             start: now,
             now,
@@ -168,11 +200,18 @@ impl Node {
             out: vec![],
             diag: Default::default(),
             assemblies: Default::default(),
-            bad: Default::default(),
+            keys: Default::default(),
+            counters: Default::default(),
+            windows: Default::default(),
+            learned: Default::default(),
             hints: Default::default(),
+            leaving: Default::default(),
+            renewed: Default::default(),
+            next_ids: Default::default(),
+            resync: Default::default(),
+            bad: Default::default(),
             routes: Default::default(),
             replies: Default::default(),
-            seen: Default::default(),
             serial: 0,
             asked: Default::default(),
             mtus: Default::default(),
@@ -210,9 +249,24 @@ impl Node {
                 n.pending.insert(topic.clone());
             }
         }
+        // Peers continue their IDs across this start: each one's first new
+        // numbered datagram sets the receive state (D-18).
+        if n.db.active() {
+            n.resync = n.peers().into_iter().collect();
+        }
+        // Want IDs do not repeat across own starts: stream datagrams a peer
+        // still has in flight from an earlier run match no new stream.
+        n.serial = n.cfg.epoch << 16;
+        n.rekey();
         n.routes();
         n.reserve()?;
         Ok(n)
+    }
+    fn rekey(&mut self) {
+        let members = self.db.members.iter().map(|(a, m)| (*a, m.key.as_str()));
+        let leaving = &self.leaving;
+        self.keys
+            .rebuild(&self.cfg.key, members, |a| leaving.contains_key(a))
     }
     fn reserve(&mut self) -> Check<()> {
         if !self.reserving {
@@ -301,50 +355,70 @@ impl Node {
                 json!({"level":"warn","reason":"more than 8 addresses, set prefer or advertise","dropped":left}),
             );
         }
-        // The status must fit one REC at MTU_MIN so that any peer can take it
-        // as address proof (D-13, D-14): the record adds 114 bytes plus the
-        // path, the REC framing HEADER plus 12.
-        let room = MTU_MIN - (HEADER + 12 + 114 + "_node".len());
         // Counters and down IDs are best effort: drop them one at a time.
         let mut data = v.to_string();
-        while data.len() > room && v["diag"].as_object().is_some_and(|d| !d.is_empty()) {
+        while data.len() > NODE_MAX && v["diag"].as_object().is_some_and(|d| !d.is_empty()) {
             let d = v["diag"].as_object_mut().unwrap();
             let last = d.keys().next_back().unwrap().clone();
             d.remove(&last);
             data = v.to_string();
         }
-        while data.len() > room && v["down"].as_array().is_some_and(|d| !d.is_empty()) {
+        while data.len() > NODE_MAX && v["down"].as_array().is_some_and(|d| !d.is_empty()) {
             v["down"].as_array_mut().unwrap().pop();
             data = v.to_string();
         }
-        let mut dropped = vec![];
-        while data.len() > room && v["addr"].as_array().is_some_and(|a| a.len() > 1) {
-            dropped.push(v["addr"].as_array_mut().unwrap().pop().unwrap());
-            data = v.to_string();
-        }
-        if !dropped.is_empty() {
-            self.log(
-                "addr",
-                json!({"level":"warn","reason":"status exceeds one datagram, set prefer or advertise","dropped":dropped}),
-            );
-        }
         data
     }
-    /// Rebuild candidate addresses. Each address belongs to one member (D-04):
-    /// manifest entries and own endpoints are fixed; a status address goes to
-    /// its only claimant, else to the member last heard from it, else to its
-    /// previous holder, else to nobody until one member proves it.
-    fn routes(&mut self) {
-        let old = std::mem::take(&mut self.routes);
-        let mut fixed: BTreeMap<SocketAddr, Id> = BTreeMap::new();
+    /// Manifest entries and own endpoints with the members they belong to.
+    fn fixed(&self) -> BTreeMap<SocketAddr, Vec<Id>> {
+        let mut fixed: BTreeMap<SocketAddr, Vec<Id>> = BTreeMap::new();
         for (&a, m) in &self.db.members {
             for x in &m.addr {
-                fixed.entry(*x).or_insert(a);
+                fixed.entry(*x).or_default().push(a);
             }
         }
         for x in &self.cfg.addrs {
-            fixed.insert(*x, self.db.own);
+            fixed.entry(*x).or_default().push(self.db.own);
         }
+        fixed
+    }
+    /// Candidate addresses of member `a`: the source of its last datagram
+    /// that raised its counter, then its status addresses and its manifest
+    /// entries stably ranked by `prefer`. The learned address stays first:
+    /// it is where the member was last heard, and a preferred CIDR does not
+    /// make an old address current. A status cannot name another member's
+    /// manifest entry or an own endpoint.
+    fn route(
+        &self,
+        a: Id,
+        status: Option<Status>,
+        fixed: &BTreeMap<SocketAddr, Vec<Id>>,
+    ) -> Vec<SocketAddr> {
+        let mine = |x: &SocketAddr| fixed.get(x).is_none_or(|o| o.iter().all(|b| *b == a));
+        let mut list: Vec<SocketAddr> = status
+            .into_iter()
+            .flat_map(|s| s.addr)
+            .filter(mine)
+            .collect();
+        list.extend(self.db.members.get(&a).into_iter().flat_map(|m| &m.addr));
+        if a == self.db.own {
+            list.extend(&self.cfg.addrs)
+        }
+        list.sort_by_key(|x| {
+            self.cfg
+                .prefer
+                .iter()
+                .position(|p| matches(x.ip(), p))
+                .unwrap_or(usize::MAX)
+        });
+        list.splice(0..0, self.learned.get(&a).copied());
+        let mut unique = BTreeSet::new();
+        list.retain(|x| unique.insert(*x));
+        list
+    }
+    /// Rebuild candidate addresses and the MTUs of members' statuses.
+    fn routes(&mut self) {
+        let fixed = self.fixed();
         let statuses: Vec<_> = self
             .db
             .members
@@ -356,69 +430,32 @@ impl Node {
             .filter_map(|(a, s)| Some((*a, s.as_ref()?.mtu.as_u64()? as usize)))
             .filter(|(_, m)| (MTU_MIN..=MTU_MAX).contains(m))
             .collect();
-        let status: BTreeMap<Id, Vec<SocketAddr>> = statuses
+        self.routes = statuses
             .into_iter()
-            .map(|(a, s)| (a, s.map(|s| s.addr).unwrap_or_default()))
+            .map(|(a, s)| (a, self.route(a, s, &fixed)))
             .collect();
-        let mut claims: BTreeMap<SocketAddr, Vec<Id>> = BTreeMap::new();
-        for (&a, list) in &status {
-            for x in list {
-                claims.entry(*x).or_default().push(a);
-            }
-        }
-        let holder = |x: &SocketAddr| -> Option<Id> {
-            if let Some(&o) = fixed.get(x) {
-                return Some(o);
-            }
-            let c = &claims[x];
-            if let [only] = c[..] {
-                return Some(only);
-            }
-            if let Some(s) = self.seen.get(x).filter(|s| c.contains(s)) {
-                return Some(*s);
-            }
-            let held: Vec<_> = c
-                .iter()
-                .filter(|b| old.get(*b).is_some_and(|l| l.contains(x)))
-                .collect();
-            if let [only] = held[..] {
-                return Some(*only);
-            }
-            None
-        };
-        for (&a, m) in &self.db.members {
-            let mut list: Vec<SocketAddr> = status[&a]
-                .iter()
-                .filter(|x| holder(x) == Some(a))
-                .copied()
-                .collect();
-            list.extend(m.addr.iter().filter(|x| fixed[*x] == a));
-            if a == self.db.own {
-                list.extend(&self.cfg.addrs)
-            }
-            list.sort_by_key(|x| {
-                self.cfg
-                    .prefer
-                    .iter()
-                    .position(|p| matches(x.ip(), p))
-                    .unwrap_or(usize::MAX)
-            });
-            let mut unique = BTreeSet::new();
-            list.retain(|x| unique.insert(*x));
+    }
+    /// An authenticated datagram of `a` that raised its counter came from
+    /// `from`: the peer is there now.
+    fn learn(&mut self, a: Id, from: SocketAddr) {
+        self.bad.remove(&(a, from));
+        self.hints.remove(&a);
+        if self.learned.insert(a, from) != Some(from) {
+            let list = self.route(a, self.status_of(a), &self.fixed());
             self.routes.insert(a, list);
         }
-        let bootstrap = &self.cfg.bootstrap;
-        self.seen.retain(|x, _| {
-            claims.contains_key(x) || fixed.contains_key(x) || bootstrap.contains(x)
-        });
     }
     fn addr(&self, a: Id) -> Option<SocketAddr> {
-        let list = self.routes.get(&a)?;
-        if list.is_empty() {
-            return self.hints.get(&a).copied();
+        if let Some(x) = self.leaving.get(&a) {
+            return Some(*x);
         }
+        let Some(list) = self.routes.get(&a).filter(|l| !l.is_empty()) else {
+            return (self.hints.get(&a))
+                .filter(|(_, t)| *t > self.now)
+                .map(|(x, _)| *x);
+        };
         list.iter()
-            .find(|x| self.bad.get(x).is_none_or(|t| *t <= self.now))
+            .find(|x| self.bad.get(&(a, **x)).is_none_or(|t| *t <= self.now))
             .copied()
             .or_else(|| list.get(self.seed as usize % list.len().max(1)).copied())
     }
@@ -434,31 +471,45 @@ impl Node {
             .get(&a)
             .map_or(MTU_MIN, |m| (*m).min(self.cfg.mtu))
     }
-    fn send(&mut self, to: SocketAddr, m: Msg) {
-        let b = m.encode(self.db.own, self.cfg.epoch);
+    /// The datagram `m` to `peer` with the next own counter and its MAC.
+    fn seal(&mut self, peer: Id, m: &Msg) -> Option<Vec<u8>> {
+        let key = self.keys.send(&peer)?;
+        let c = self.counters.entry(peer).or_default();
+        *c += 1;
+        Some(m.encode(self.db.own, self.cfg.epoch, *c, key))
+    }
+    fn send(&mut self, to: SocketAddr, peer: Id, m: Msg) {
+        let Some(b) = self.seal(peer, &m) else { return };
         self.log("send", json!({"peer":to,"msg_id":m.number(),"type":b[1]}));
         self.out.push(Command::SendUdp(to, b))
     }
-    /// Send outside a peer queue, to an endpoint whose MTU is not known.
-    fn direct(&mut self, to: SocketAddr, r: &Record) {
-        if r.raw.len() + HEADER + 12 <= MTU_MIN {
-            self.send(to, Msg::Rec(0, 0, vec![r.raw.to_vec()]))
-        } else {
-            let size = MTU_MIN - FRAG_HEADER;
-            for (i, b) in r.raw.chunks(size).enumerate() {
-                self.send(
-                    to,
-                    Msg::Frag(
-                        0,
-                        0,
-                        r.hash,
-                        r.raw.len() as u32,
-                        (i * size) as u32,
-                        b.to_vec(),
-                    ),
-                )
-            }
+    fn send_hello(&mut self, to: SocketAddr) {
+        let b = Msg::Hello.encode(self.db.own, self.cfg.epoch, 0, &[0; 32]);
+        self.log("send", json!({"peer":to,"type":b[1]}));
+        self.out.push(Command::SendUdp(to, b))
+    }
+    /// Answer a member's empty HELLO with an empty HELLO, at most once per
+    /// address per HELLO_REPLY: no larger than the request. Never an
+    /// authenticated datagram: an attacker could relay a fresh one from its
+    /// own address and move a route there. A full map evicts its oldest
+    /// entry, so spoofed sources cannot block the replies to others.
+    fn reply(&mut self, to: SocketAddr) {
+        if !self.db.active() || self.replies.get(&to).is_some_and(|&t| t > self.now) {
+            return;
         }
+        if self.replies.len() >= INPUT_QUEUE {
+            let now = self.now;
+            self.replies.retain(|_, t| *t > now);
+        }
+        if self.replies.len() >= INPUT_QUEUE
+            && let Some(old) = (self.replies.iter())
+                .min_by_key(|(x, t)| (**t, **x))
+                .map(|(x, _)| *x)
+        {
+            self.replies.remove(&old);
+        }
+        self.replies.insert(to, self.now + HELLO_REPLY);
+        self.send_hello(to)
     }
     fn peers(&self) -> Vec<Id> {
         self.db
@@ -469,6 +520,33 @@ impl Node {
             .collect()
     }
     fn flush(&mut self, a: Id) {
+        self.send_queue(a);
+        if self.leaving.contains_key(&a) {
+            let p = self.peers.get(&a);
+            if p.is_none_or(|p| p.down || p.pending() == 0) {
+                self.forget(a, p.is_some_and(|p| !p.down))
+            }
+        }
+    }
+    /// The removal of `a` is delivered or RETRIES ran out: drop its key,
+    /// route and peer state.
+    fn forget(&mut self, a: Id, delivered: bool) {
+        self.leaving.remove(&a);
+        self.renewed.remove(&a);
+        self.restarted.remove(&a);
+        self.windows.remove(&a);
+        self.drop_peer(a);
+        self.assemblies.clear(a);
+        self.bad.retain(|(b, _), _| *b != a);
+        self.rekey();
+        self.log("removed", json!({"peer":hex(&a),"delivered":delivered}))
+    }
+    fn drop_peer(&mut self, a: Id) {
+        if let Some(p) = self.peers.remove(&a) {
+            self.next_ids.insert(a, (p.continue_at(), p.epoch));
+        }
+    }
+    fn send_queue(&mut self, a: Id) {
         let Some(to) = self.addr(a) else { return };
         let mtu = self.mtu(a);
         let Some(p) = self.peers.get_mut(&a) else {
@@ -480,7 +558,7 @@ impl Node {
         let ack = p.ack(self.now, self.input_free.min(INPUT_QUEUE) as u16);
         let list = p.poll(self.now, mtu);
         if p.down {
-            self.bad.insert(to, self.now + ADDR_RETRY);
+            self.bad.insert((a, to), self.now + ADDR_RETRY);
             self.wants.retain(|_, v| v.peer != a);
             self.pages.remove(&a);
             self.offers.remove(&a);
@@ -488,14 +566,14 @@ impl Node {
             self.log("down", json!({"peer":hex(&a)}))
         }
         if let Some(m) = ack {
-            self.send(to, m)
+            self.send(to, a, m)
         }
         for (m, retry) in list {
             if retry {
                 self.count("retx");
                 self.log("retx", json!({"peer":hex(&a),"msg_id":m.number()}))
             }
-            self.send(to, m)
+            self.send(to, a, m)
         }
     }
     fn broadcast(&mut self, r: &Record) {
@@ -523,12 +601,19 @@ impl Node {
         if let Err(e) = &result {
             self.log("status", json!({"level":"error","reason":e}));
         }
-        if let Ok(r) = result {
+        if result.is_ok() {
             self.node_due = self.now + NODE_PERIOD;
-            for addr in self.cfg.bootstrap.clone() {
-                if !self.routes.values().any(|v| v.contains(&addr)) {
-                    self.direct(addr, &r)
-                }
+            self.greet()
+        }
+    }
+    /// First contact with bootstrap endpoints whose member is not known:
+    /// an empty HELLO, which a member answers with SUM. Only a route, which
+    /// authenticated data set, makes an address known: a hint, which an
+    /// unauthenticated HELLO set, does not.
+    fn greet(&mut self) {
+        for addr in self.cfg.bootstrap.clone() {
+            if !self.routes.values().any(|v| v.contains(&addr)) {
+                self.send_hello(addr)
             }
         }
     }
@@ -644,7 +729,7 @@ impl Node {
             self.routes();
             if let Some(list) = self.routes.get(&r.author) {
                 for x in list {
-                    self.bad.remove(x);
+                    self.bad.remove(&(r.author, *x));
                 }
             }
         }
@@ -665,11 +750,62 @@ impl Node {
     }
     fn install(&mut self, r: Record) -> Check<()> {
         let old = self.routes.clone();
+        let was_active = self.db.active();
+        let last: BTreeMap<Id, SocketAddr> = self
+            .peers()
+            .into_iter()
+            .filter_map(|a| Some((a, self.addr(a)?)))
+            .collect();
+        let before: BTreeSet<Id> = self.db.members.keys().copied().collect();
         self.db.install(r.clone())?;
+        // A member removed now gets the manifest under the old pair key,
+        // the only one it can verify, through the reliable queue (D-15).
+        let members = &self.db.members;
+        self.leaving.retain(|a, _| !members.contains_key(a));
+        self.resync.retain(|a| members.contains_key(a));
+        if self.db.active() {
+            for (a, x) in last {
+                if !self.db.members.contains_key(&a) {
+                    self.leaving.insert(a, x);
+                }
+            }
+        } else {
+            self.leaving.clear()
+        }
+        // A readmitted member starts with no replay state: its epoch may
+        // have run ahead of the clock it has now (a lost data directory),
+        // and readmission is how the operator lets it in again.
+        for a in self.db.members.keys() {
+            if !before.contains(a) {
+                self.windows.remove(a);
+                self.db.epochs.remove(a);
+            }
+        }
+        let (members, leaving) = (&self.db.members, &self.leaving);
+        let kept = |a: &Id| members.contains_key(a) || leaving.contains_key(a);
+        self.windows.retain(|a, _| kept(a));
+        self.restarted.retain(kept);
+        self.renewed.retain(|a| leaving.contains_key(a));
+        // A member added now (every member, when this node returns) gets
+        // the own IDs where they stopped, and may have dropped its state:
+        // its next numbered datagram sets the receive state.
+        if self.db.active() && !was_active {
+            self.peers.clear();
+        }
+        for a in self.peers() {
+            if self.db.active() && (!was_active || !before.contains(&a)) {
+                self.resync.insert(a);
+                if let Some((next, epoch)) = self.next_ids.remove(&a) {
+                    self.peers.insert(a, Peer::continuing(next, epoch));
+                }
+            }
+        }
+        self.rekey();
+        // Without statuses an excluded node probes members where they were.
         if !self.db.active() {
             for (id, list) in &old {
                 if let Some(x) = list.first() {
-                    self.hints.insert(*id, *x);
+                    self.learned.entry(*id).or_insert(*x);
                 }
             }
         }
@@ -678,20 +814,19 @@ impl Node {
             "manifest",
             json!({"level":"info","network":self.db.manifest.network,"serial":r.seq}),
         );
-        for (a, v) in old {
+        for a in old.into_keys() {
             if !self.db.members.contains_key(&a) {
-                if a != self.db.own
-                    && let Some(&addr) = v.first()
-                {
-                    self.direct(addr, &r)
+                if !self.leaving.contains_key(&a) {
+                    self.drop_peer(a);
                 }
-                self.peers.remove(&a);
                 self.assemblies.clear(a);
                 self.pages.remove(&a);
                 self.offers.remove(&a);
                 self.refused.retain(|(p, _), _| *p != a);
             }
         }
+        self.learned
+            .retain(|id, _| self.db.members.contains_key(id));
         self.hints.retain(|id, _| self.db.members.contains_key(id));
         self.wants.clear();
         self.pages.clear();
@@ -699,12 +834,23 @@ impl Node {
         self.refused.clear();
         self.routes();
         if self.db.active() {
+            for a in self.leaving.keys().copied().collect::<Vec<_>>() {
+                let p = self.peers.entry(a).or_default();
+                // Only the manifest goes; a peer marked down gets one more
+                // round of RETRIES for it.
+                p.clear_queue();
+                p.down = false;
+                p.enqueue(r.clone(), 0);
+                self.flush(a)
+            }
             self.broadcast(&r);
             self.announce();
             self.summaries()
         } else {
             self.log("member", json!({"level":"error","reason":"not a member"}));
-            self.peers.clear();
+            for a in self.peers.keys().copied().collect::<Vec<_>>() {
+                self.drop_peer(a)
+            }
             self.pending.clear();
             self.assemblies = Default::default()
         }
@@ -723,23 +869,25 @@ impl Node {
         self.sum_due =
             self.now + SUM_PERIOD * 4 / 5 + u64::from(self.seed) % (SUM_PERIOD * 2 / 5 + 1);
         let digest = self.digest();
-        let mut to: BTreeSet<_> = self
-            .peers()
-            .into_iter()
-            .filter_map(|a| self.addr(a))
-            .collect();
-        to.extend(&self.cfg.bootstrap);
         self.log("sum", json!({}));
-        for x in to {
-            self.send(x, Msg::Sum(digest))
+        for a in self.peers() {
+            if let Some(x) = self.addr(a) {
+                self.send(x, a, Msg::Sum(digest))
+            }
         }
+        self.greet()
     }
-    fn full(&mut self, to: SocketAddr, mtu: usize) {
+    /// SUMFULL pages to `a` at its route: a late or replayed datagram,
+    /// which does not route, never directs the answer.
+    fn full(&mut self, a: Id) {
+        let Some(to) = self.addr(a) else { return };
+        let mtu = self.mtu(a);
         let marks: Vec<_> = self.db.marks.iter().map(|(a, w)| (*a, *w)).collect();
         let cap = (mtu - HEADER - 2) / 24;
         for (i, b) in marks.chunks(cap).enumerate() {
             self.send(
                 to,
+                a,
                 Msg::Full(i as u8, marks.len().div_ceil(cap) as u8, b.to_vec()),
             )
         }
@@ -863,7 +1011,7 @@ impl Node {
             "want",
             json!({"want_id":w,"author":hex(&a),"from":from,"peer":hex(&peer)}),
         );
-        self.send(to, Msg::Want(w, a, from))
+        self.send(to, peer, Msg::Want(w, a, from))
     }
     fn answer(&mut self, peer: Id, w: u32, a: Id, from: u64) {
         let mut to = self.db.mark(a);
@@ -935,7 +1083,7 @@ impl Node {
         self.request();
         Ok(())
     }
-    fn ingest(&mut self, peer: Id, n: u32, w: u32, bytes: &[u8]) -> Check<()> {
+    fn ingest(&mut self, peer: Id, w: u32, bytes: &[u8]) -> Check<()> {
         let r = Record::parse(bytes)?;
         if w != 0 {
             let s = self.wants.get_mut(&w).ok_or("stream")?;
@@ -946,9 +1094,6 @@ impl Node {
         }
         if r.path == "_manifest" {
             return self.install(r);
-        }
-        if n == 0 && (r.path != "_node" || r.author != peer) {
-            return Err("format");
         }
         let a = r.author;
         let before = self.db.mark(a);
@@ -990,9 +1135,9 @@ impl Node {
         result
     }
     fn data(&mut self, a: Id, m: &Msg) -> Check<()> {
-        let (n, w, list) = match m {
-            Msg::Rec(n, w, l) => (*n, *w, l.clone()),
-            Msg::Frag(n, w, h, ..) => {
+        let (w, list) = match m {
+            Msg::Rec(_, w, l) => (*w, l.clone()),
+            Msg::Frag(_, w, h, ..) => {
                 if *w != 0 {
                     let s = self
                         .wants
@@ -1015,48 +1160,22 @@ impl Node {
                 if let Some(s) = self.wants.get_mut(w) {
                     s.partial.remove(h);
                 }
-                (*n, *w, vec![b])
+                (*w, vec![b])
             }
             _ => return Err("format"),
         };
         for b in list {
-            if let Err(e) = self.ingest(a, n, w, &b) {
+            if let Err(e) = self.ingest(a, w, &b) {
                 self.drop_event(e);
-                if !matches!(e, "expired" | "stale" | "dup") {
+                // Only the stream's own peer can end it with a bad record.
+                if !matches!(e, "expired" | "stale" | "dup")
+                    && self.wants.get(&w).is_some_and(|s| s.peer == a)
+                {
                     self.wants.remove(&w);
                 }
             }
         }
         Ok(())
-    }
-    fn new_address(&self, from: SocketAddr, a: Id, m: &Msg) -> bool {
-        let Msg::Rec(_, 0, list) = m else {
-            return false;
-        };
-        if list.len() != 1 {
-            return false;
-        }
-        let Ok(r) = Record::parse(&list[0]) else {
-            return false;
-        };
-        if r.path != "_node" || r.value().len() > NODE_MAX {
-            return false;
-        }
-        let Ok(s) = serde_json::from_slice::<Status>(r.value()) else {
-            return false;
-        };
-        let now = self.now / 1000;
-        r.path == "_node"
-            && s.addr.len() <= NODE_ADDRS
-            && r.author == a
-            && r.expires > now
-            && r.expires <= now + TTL_MAX + CLOCK_SKEW
-            && s.at <= now + CLOCK_SKEW
-            && s.addr.contains(&from)
-            && s.addr.iter().all(|x| !x.ip().is_unspecified())
-            && self.db.index.get(&a).and_then(|i| i.get(&r.seq)).is_none()
-            && self.db.get(a, "_node").is_none_or(|o| o.seq < r.seq)
-            && r.verify(&unhex(&self.db.members[&a].key).unwrap())
     }
     pub fn udp(&mut self, now: u64, from: SocketAddr, b: &[u8]) {
         self.now = now;
@@ -1065,50 +1184,52 @@ impl Node {
         }
     }
     fn handle(&mut self, from: SocketAddr, b: &[u8]) -> Check<()> {
-        let (a, epoch, m) = Msg::parse(b, MTU_MAX)?;
-        if a == self.db.own {
-            return Err("addr");
+        let keys = &self.keys;
+        // An unknown sender gets no reply at all (D-15).
+        let ((a, epoch, counter), m) = Msg::parse(b, MTU_MAX, |s| keys.recv(s).copied())?;
+        if let Msg::Hello = m {
+            return self.hello(from, a);
         }
-        if !self.db.members.contains_key(&a) {
-            if self.db.active()
-                && self.replies.get(&from).is_none_or(|&t| t <= self.now)
-                && self.replies.len() < INPUT_QUEUE
-            {
-                self.replies.insert(from, self.now + MANIFEST_REPLY);
-                self.direct(from, &self.db.signed.clone())
+        // The MAC holds: only a replay remains to refuse. Any other source
+        // address is the peer roaming.
+        // A window restored from the snapshot refuses every counter it
+        // covers; the first datagram above them may predate the last
+        // snapshot of a crash, so only a newer epoch or a counter above one
+        // seen in this run routes.
+        let restored = self.db.epochs.get(&a).copied();
+        let w = (self.windows.entry(a)).or_insert_with(|| Window::restored(restored));
+        let raised = w.accept(epoch, counter)?;
+        if let Some(s) = w.saved().filter(|_| self.db.members.contains_key(&a)) {
+            self.db.epochs.insert(a, s);
+        }
+        if let Some(x) = self.leaving.get_mut(&a) {
+            // A removed member: only the ACK of its removal counts.
+            if raised {
+                *x = from
             }
-            return Err("member");
+            // It restarted: the removal goes again with fresh retries, once.
+            let p = self.peers.entry(a).or_default();
+            if p.epoch.is_some_and(|e| e != epoch) && self.renewed.insert(a) {
+                p.restart(epoch);
+                p.clear_queue();
+                p.enqueue(self.db.signed.clone(), 0);
+                self.restarted.insert(a);
+                self.assemblies.clear(a);
+            }
+            p.epoch = Some(epoch);
+            let Msg::Ack(ids, c) = m else {
+                self.flush(a);
+                return Err("member");
+            };
+            if let Some(p) = self.peers.get_mut(&a) {
+                p.acknowledged(self.now, &ids, c)
+            }
+            self.flush(a);
+            return Ok(());
         }
-        // A signed status sent from an address proves it, since the overlay
-        // authenticates sources. A proof takes an address from a claim that
-        // only another status makes; manifest entries and own endpoints stay.
-        let fixed = self.cfg.addrs.contains(&from)
-            || self
-                .db
-                .members
-                .iter()
-                .any(|(o, m)| *o != a && m.addr.contains(&from));
-        let held = self
-            .routes
-            .iter()
-            .any(|(other, v)| *other != a && v.contains(&from));
-        if fixed {
-            return Err("addr");
+        if raised {
+            self.learn(a, from)
         }
-        let list = &self.routes[&a];
-        let known = list.contains(&from) || list.is_empty() && self.cfg.bootstrap.contains(&from);
-        // A status address that nobody holds is accepted from its claimant.
-        let claimed = !held && !known && self.status_of(a).is_some_and(|s| s.addr.contains(&from));
-        let proof = (held || !known && !claimed) && self.new_address(from, a, &m);
-        if held && !proof || !(known || claimed || proof) {
-            return Err("addr");
-        }
-        let list = &self.routes[&a];
-        if list.is_empty() && self.cfg.bootstrap.contains(&from) {
-            self.hints.insert(a, from);
-        }
-        // Proof for a contested address; storing the status rebuilds routes.
-        self.seen.insert(from, a);
         self.log("recv", json!({"peer":hex(&a),"msg_id":m.number()}));
         if !self.db.active()
             && !matches!(
@@ -1125,7 +1246,10 @@ impl Node {
             self.restarted.insert(a);
         }
         if p.epoch.is_some_and(|e| e != epoch) {
-            *p = Peer::default();
+            // A restarted peer numbers from one again; the own IDs continue
+            // and it takes them from its first new one (D-18).
+            self.resync.remove(&a);
+            p.restart(epoch);
             self.assemblies.clear(a);
             self.wants.retain(|_, s| s.peer != a);
             self.pages.remove(&a);
@@ -1134,16 +1258,31 @@ impl Node {
         }
         p.epoch = Some(epoch);
         p.down = false;
-        let fresh = if let Some(n) = m.number() {
-            p.receive(n, self.now)?
-        } else {
-            true
+        let active = self.db.active();
+        // Only a new datagram sets the receive state of a resync: a replayed
+        // old one, or the first after a restore, is processed and
+        // acknowledged without it.
+        let fresh = match m.number() {
+            Some(n) if active && raised && self.resync.remove(&a) => p.resume(n, self.now)?,
+            Some(n) if active && self.resync.contains(&a) => {
+                p.ack_only(n, self.now);
+                true
+            }
+            Some(n) if active => p.receive(n, self.now)?,
+            Some(n) => {
+                p.ack_only(n, self.now);
+                true
+            }
+            None => true,
         };
         if up {
             self.refused.retain(|(p, _), _| *p != a);
             self.log("up", json!({"peer":hex(&a)}));
-            self.send(from, Msg::Sum(self.digest()))
+            if let Some(to) = self.addr(a) {
+                self.send(to, a, Msg::Sum(self.digest()))
+            }
         }
+        let number = m.number();
         if fresh {
             match m {
                 Msg::Rec(..) | Msg::Frag(..) => self.data(a, &m)?,
@@ -1154,7 +1293,7 @@ impl Node {
                     .acknowledged(self.now, &ids, c),
                 Msg::Sum(h) => {
                     if h != self.digest() {
-                        self.full(from, self.mtu(a))
+                        self.full(a)
                     }
                 }
                 Msg::Full(page, total, pairs) => {
@@ -1185,6 +1324,7 @@ impl Node {
                     self.request()
                 }
                 Msg::Want(w, author, f) => self.answer(a, w, author, f),
+                Msg::Hello => {}
                 Msg::Done(_, w, author, f, t) => {
                     if let Err(e) = self.done(a, w, author, f, t) {
                         // A refused DONE ends the stream so another peer can
@@ -1203,7 +1343,51 @@ impl Node {
                 }
             }
         }
+        // A manifest that changed the own membership dropped the peer
+        // state; the datagram that carried it is still acknowledged, and
+        // an active node continues at the sender's ID.
+        if let Some(n) = number
+            && (self.resync.contains(&a) || !self.peers.contains_key(&a))
+        {
+            let p = self.peers.entry(a).or_default();
+            if p.epoch.is_some_and(|e| e != epoch) {
+                p.restart(epoch)
+            }
+            p.epoch = Some(epoch);
+            if self.db.active() && raised {
+                self.resync.remove(&a);
+                p.resume(n, self.now)?;
+            } else {
+                p.ack_only(n, self.now)
+            }
+        }
         self.flush(a);
+        Ok(())
+    }
+    /// An empty HELLO from `a`, unauthenticated: a request for contact.
+    /// It never moves a route and never gets an authenticated answer,
+    /// except a probe of a configured bootstrap address.
+    fn hello(&mut self, from: SocketAddr, a: Id) -> Check<()> {
+        if a == self.db.own {
+            return Ok(());
+        }
+        if !self.db.members.contains_key(&a) {
+            return Err("member");
+        }
+        // A bootstrap address answered as a member without a route:
+        // probe it with authenticated SUMs, whose answers route. Two, since
+        // a member with no saved state of this node routes only from its
+        // second datagram.
+        if self.cfg.bootstrap.contains(&from) {
+            if self.addr(a).is_none() {
+                self.hints.insert(a, (from, self.now + ADDR_RETRY));
+                for _ in 0..2 {
+                    self.send(from, a, Msg::Sum(self.digest()))
+                }
+            }
+        } else {
+            self.reply(from)
+        }
         Ok(())
     }
     /// Close the startup window once every reachable member has answered
@@ -1321,6 +1505,7 @@ impl Node {
         if now >= self.gc_due {
             self.gc_due = now + GC_PERIOD;
             self.replies.retain(|_, t| *t > now);
+            self.hints.retain(|_, (_, t)| *t > now);
             self.bad.retain(|_, t| *t > now);
             for (path, s) in self.db.gc(now / 1000) {
                 if self

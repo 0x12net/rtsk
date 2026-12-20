@@ -24,6 +24,10 @@ pub struct Peer {
     queue: VecDeque<Job>,
     through: u32,
     window: BTreeSet<u32>,
+    /// Where the receive state last resumed at the sender's ID, and the IDs
+    /// below it seen since: up to INPUT_QUEUE of them are still new.
+    resumed: u32,
+    below: BTreeSet<u32>,
     acks: BTreeSet<u32>,
     due: u64,
 }
@@ -42,6 +46,8 @@ impl Default for Peer {
             queue: Default::default(),
             through: 0,
             window: Default::default(),
+            resumed: 0,
+            below: Default::default(),
             acks: Default::default(),
             due: 0,
         }
@@ -83,6 +89,68 @@ impl Peer {
     pub fn finish(&mut self, w: u32, a: Id, f: u64, t: u64) {
         self.queue.push_back(Job::End(w, a, f, t))
     }
+    /// Drop unsent jobs; datagrams in flight keep their IDs.
+    pub fn clear_queue(&mut self) {
+        self.queue.clear()
+    }
+    /// Acknowledge `n` without tracking it: an excluded node takes every
+    /// datagram as new, since only idempotent manifests matter to it.
+    pub fn ack_only(&mut self, n: u32, now: u64) {
+        if self.acks.is_empty() {
+            self.due = now + ACK_DELAY
+        }
+        self.acks.insert(n);
+    }
+    /// Restart the receive state at the sender's ID `n`: this side has no
+    /// receive state the sender's IDs follow (it started, returned or got
+    /// the member back). IDs up to INPUT_QUEUE below `n` that arrive later
+    /// (sent earlier, reordered or retransmitted) are still new once each.
+    pub fn resume(&mut self, n: u32, now: u64) -> Check<bool> {
+        self.through = n.saturating_sub(1);
+        self.window.clear();
+        self.resumed = n;
+        self.below.clear();
+        self.receive(n, now)
+    }
+    /// The peer restarted (a new epoch): it lost its state of this pair and
+    /// numbers its own IDs from one again, so the receive state starts
+    /// over. The own IDs continue: the peer takes them from the first one
+    /// it gets, and IDs already issued stay in flight so its receive state
+    /// gets no hole, with fresh retries. Unsent stream jobs of its previous
+    /// run go; a DONE in flight is sent again ending at its `from`, so it
+    /// raises no mark.
+    pub fn restart(&mut self, epoch: u32) {
+        self.epoch = Some(epoch);
+        self.down = false;
+        self.credit = INPUT_QUEUE;
+        self.through = 0;
+        self.window.clear();
+        self.resumed = 0;
+        self.below.clear();
+        self.acks.clear();
+        self.queue.retain(|j| matches!(j, Job::Data(_, 0, _)));
+        for f in self.flight.values_mut() {
+            f.retries = 0;
+            f.rto = RTO_INIT;
+            if let Msg::Done(_, _, _, from, to) = &mut f.msg {
+                *to = *from
+            }
+        }
+    }
+    /// Where the own IDs continue for a member that leaves and may return:
+    /// the lowest one not acknowledged, else the next. IDs in flight may
+    /// have arrived, so the peer may take their reuse as duplicates.
+    pub fn continue_at(&self) -> u32 {
+        self.flight.keys().next().copied().unwrap_or(self.next)
+    }
+    /// A fresh peer in `epoch` whose own IDs continue at `next`.
+    pub fn continuing(next: u32, epoch: Option<u32>) -> Self {
+        Self {
+            next,
+            epoch,
+            ..Self::default()
+        }
+    }
     pub fn receive(&mut self, n: u32, now: u64) -> Check<bool> {
         if n == 0 {
             return Ok(true);
@@ -94,6 +162,9 @@ impl Peer {
             self.due = now + ACK_DELAY
         }
         self.acks.insert(n);
+        if n < self.resumed && n >= self.resumed.saturating_sub(INPUT_QUEUE as u32) {
+            return Ok(self.below.insert(n));
+        }
         if n <= self.through || !self.window.insert(n) {
             return Ok(false);
         }
@@ -243,6 +314,93 @@ impl Peer {
         out
     }
 }
+/// Replay protection for the datagrams of one peer: its highest epoch and,
+/// within it, the counters seen in the last REPLAY_WINDOW (WireGuard style).
+/// A window restored from a snapshot knows the epoch and the highest
+/// counter: every counter at or below it is refused (D-17). A window with
+/// no saved state knows nothing: its first datagram may be a captured old
+/// one, so, like the first after a restore, it does not count as new.
+#[derive(Default)]
+pub struct Window {
+    epoch: Option<u32>,
+    top: u64,
+    bits: Vec<u64>,
+    restored: bool,
+}
+impl Window {
+    /// The window of a peer whose highest epoch and counter a snapshot
+    /// kept: lower epochs and counters at or below it are refused. Without
+    /// saved state the first datagram, in any epoch, is not new.
+    pub fn restored(saved: Option<(u32, u64)>) -> Self {
+        let Some((epoch, top)) = saved else {
+            return Self {
+                restored: true,
+                ..Self::default()
+            };
+        };
+        Self {
+            epoch: Some(epoch),
+            top,
+            bits: vec![u64::MAX; (REPLAY_WINDOW / 64) as usize],
+            restored: true,
+        }
+    }
+    pub fn epoch(&self) -> Option<u32> {
+        self.epoch
+    }
+    /// Highest epoch and counter, for the snapshot.
+    pub fn saved(&self) -> Option<(u32, u64)> {
+        Some((self.epoch?, self.top))
+    }
+    fn bit(n: u64) -> (usize, u64) {
+        let i = n % REPLAY_WINDOW;
+        ((i / 64) as usize, 1 << (i % 64))
+    }
+    /// Record a counter of a datagram with a verified MAC. A lower epoch, a
+    /// counter below the window or one already seen is `replay`. Returns
+    /// whether the datagram opens a new epoch or raises the highest counter
+    /// seen in this run: the first datagram after a restore does not, since
+    /// it may have been sent before the last snapshot of a crashed node, and
+    /// neither does the first one of a window with no saved state.
+    pub fn accept(&mut self, epoch: u32, n: u64) -> Check<bool> {
+        if n == 0 || self.epoch.is_some_and(|e| epoch < e) {
+            return Err("replay");
+        }
+        if self.epoch != Some(epoch) {
+            *self = Self {
+                epoch: Some(epoch),
+                top: 0,
+                bits: vec![0; (REPLAY_WINDOW / 64) as usize],
+                // A known epoch was passed: this one is newer than it.
+                restored: self.epoch.is_none() && self.restored,
+            };
+        }
+        let raised = self.mark(n)?;
+        Ok(raised && !std::mem::take(&mut self.restored))
+    }
+    fn mark(&mut self, n: u64) -> Check<bool> {
+        if n > self.top {
+            if n - self.top >= REPLAY_WINDOW {
+                self.bits.fill(0)
+            } else {
+                for k in self.top + 1..n {
+                    let (i, b) = Self::bit(k);
+                    self.bits[i] &= !b
+                }
+            }
+            self.top = n;
+            let (i, b) = Self::bit(n);
+            self.bits[i] |= b;
+            return Ok(true);
+        }
+        let (i, b) = Self::bit(n);
+        if self.top - n >= REPLAY_WINDOW || self.bits[i] & b != 0 {
+            return Err("replay");
+        }
+        self.bits[i] |= b;
+        Ok(false)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +454,117 @@ mod tests {
         assert!(p.receive(1, 2).unwrap());
         assert_eq!(p.through, 2);
         assert_eq!(p.ack(20, 8), Some(Msg::Ack(vec![(1, 2)], 8)))
+    }
+    #[test]
+    fn resume_keeps_earlier_ids_open() {
+        let mut p = Peer::default();
+        assert!(p.resume(2000, 0).unwrap());
+        assert!(!p.receive(2000, 1).unwrap());
+        // IDs sent earlier and arriving later are new once each.
+        assert!(p.receive(1999, 2).unwrap());
+        assert!(!p.receive(1999, 3).unwrap());
+        assert!(p.receive(2000 - INPUT_QUEUE as u32, 4).unwrap());
+        assert!(!p.receive(1999 - INPUT_QUEUE as u32, 5).unwrap());
+        assert!(p.receive(2001, 6).unwrap());
+        assert_eq!(p.through, 2001);
+        // A new resume forgets them.
+        assert!(p.resume(5000, 7).unwrap());
+        assert!(p.receive(1999, 8).is_ok_and(|new| !new));
+        assert!(p.receive(4999, 9).unwrap());
+    }
+    #[test]
+    fn a_peer_restart_keeps_the_own_ids() {
+        let (_, k) = crate::db::tests::fixture();
+        let mut p = Peer::default();
+        p.enqueue(crate::db::tests::rec(&k, 1, "a", 10), 0);
+        p.finish(7, [1; 16], 3, 9);
+        assert_eq!(p.poll(0, 1200).len(), 2);
+        p.enqueue(crate::db::tests::rec(&k, 2, "b", 10), 0);
+        p.enqueue(crate::db::tests::rec(&k, 3, "c", 10), 5);
+        p.finish(5, [1; 16], 0, 3);
+        assert!(p.receive(40, 0).unwrap());
+        p.restart(9);
+        assert_eq!(p.epoch, Some(9));
+        // The receive state starts over: the peer numbers from one.
+        assert!(p.receive(1, 0).unwrap());
+        assert_eq!(p.ack(100, 8), Some(Msg::Ack(vec![(1, 1)], 8)));
+        // IDs in flight are sent again, a DONE ending at its start; only
+        // the push is left of the queue and continues the own IDs.
+        let out = p.poll(5000, 1200);
+        assert!(matches!(&out[0].0, Msg::Rec(1, 0, _)));
+        assert!(matches!(out[1].0, Msg::Done(2, 7, _, 3, 3)));
+        assert_eq!(p.pending(), 3);
+        p.acknowledged(5010, &[(1, 2)], 8);
+        let out = p.poll(5020, 1200);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(&out[0].0, Msg::Rec(3, 0, _)));
+    }
+    #[test]
+    fn replay_window() {
+        let mut w = Window::default();
+        assert_eq!(w.accept(5, 0), Err("replay"));
+        assert_eq!(w.accept(5, 10), Ok(true));
+        assert_eq!(w.accept(5, 10), Err("replay"));
+        // Reordering inside the window is accepted once.
+        assert_eq!(w.accept(5, 7), Ok(false));
+        assert_eq!(w.accept(5, 7), Err("replay"));
+        assert_eq!(w.accept(5, 11), Ok(true));
+        assert_eq!(w.accept(5, 9), Ok(false));
+        assert_eq!(w.accept(5, 11 + REPLAY_WINDOW - 1), Ok(true));
+        assert_eq!(w.accept(5, 10), Err("replay"));
+        assert_eq!(w.accept(5, 11), Err("replay"));
+        assert_eq!(w.accept(5, 12), Ok(false));
+        // A jump beyond the window forgets every older counter.
+        assert_eq!(w.accept(5, 10 * REPLAY_WINDOW), Ok(true));
+        assert_eq!(w.accept(5, 9 * REPLAY_WINDOW + 1), Ok(false));
+        assert_eq!(w.accept(5, 9 * REPLAY_WINDOW), Err("replay"));
+        // An old epoch is a replay, a new one starts over.
+        assert_eq!(w.accept(4, 10 * REPLAY_WINDOW + 1), Err("replay"));
+        assert_eq!(w.accept(6, 1), Ok(true));
+        assert_eq!(w.accept(5, 1), Err("replay"));
+        assert_eq!(w.accept(6, 1), Err("replay"));
+    }
+    #[test]
+    fn restored_window() {
+        let mut w = Window::restored(Some((5, 50)));
+        assert_eq!(w.accept(4, 100), Err("replay"));
+        assert_eq!(w.accept(5, 0), Err("replay"));
+        // Counters the snapshot covers are refused (D-17), and a refused
+        // one does not use up the first datagram.
+        assert_eq!(w.accept(5, 50), Err("replay"));
+        assert_eq!(w.accept(5, 1), Err("replay"));
+        // The first datagram above them is taken but does not count as new:
+        // it may predate the snapshot of a crash. Only one above it does.
+        assert_eq!(w.accept(5, 52), Ok(false));
+        assert_eq!(w.accept(5, 52), Err("replay"));
+        assert_eq!(w.accept(5, 51), Ok(false));
+        assert_eq!(w.accept(5, 53), Ok(true));
+        assert_eq!(w.saved(), Some((5, 53)));
+        // A jump beyond the window right after a restore still refuses
+        // every counter the snapshot covered.
+        let mut w = Window::restored(Some((5, 50)));
+        assert_eq!(w.accept(5, 50 + REPLAY_WINDOW + 10), Ok(false));
+        assert_eq!(w.accept(5, 50), Err("replay"));
+        assert_eq!(w.accept(5, 60), Err("replay"));
+        // Counters near the top of u64 do not overflow.
+        let mut w = Window::default();
+        assert_eq!(w.accept(5, u64::MAX), Ok(true));
+        assert_eq!(w.accept(5, u64::MAX - 1), Ok(false));
+        assert_eq!(w.accept(5, 1), Err("replay"));
+        // A newer epoch counts at once.
+        let mut w = Window::restored(Some((5, 50)));
+        assert_eq!(w.accept(6, 1), Ok(true));
+        assert_eq!(w.accept(5, 9), Err("replay"));
+        // No saved state: the first datagram, in whatever epoch, is taken
+        // but is not new; the next higher one is.
+        let mut w = Window::restored(None);
+        assert_eq!(w.accept(7, 5), Ok(false));
+        assert_eq!(w.accept(7, 5), Err("replay"));
+        assert_eq!(w.accept(7, 4), Ok(false));
+        assert_eq!(w.accept(7, 6), Ok(true));
+        let mut w = Window::restored(None);
+        assert_eq!(w.accept(7, 5), Ok(false));
+        assert_eq!(w.accept(8, 1), Ok(true));
     }
     #[test]
     fn retries() {

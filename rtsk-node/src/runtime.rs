@@ -119,6 +119,99 @@ mod tests {
         atomic(d.path(), "seq", b"0").unwrap();
         assert!(bound(d.path()).is_err());
     }
+    #[test]
+    fn epoch_file() {
+        let d = tempfile::tempdir().unwrap();
+        let read = || fs::read_to_string(d.path().join("epoch")).unwrap();
+        // Fresh: Unix seconds, written with a newline.
+        assert_eq!(epoch(d.path(), 5_000_999).unwrap(), 5000);
+        assert_eq!(read(), "5000\n");
+        // Two restarts within one second still rise.
+        assert_eq!(epoch(d.path(), 5_000_999).unwrap(), 5001);
+        assert_eq!(epoch(d.path(), 5_001_000).unwrap(), 5002);
+        // A clock behind the saved epoch does not lower it.
+        assert_eq!(epoch(d.path(), 1_000).unwrap(), 5003);
+        // A clock ahead wins.
+        assert_eq!(epoch(d.path(), 9_000_000).unwrap(), 9000);
+        assert_eq!(read(), "9000\n");
+        for bad in [
+            &b"x\n"[..],
+            b"0\n",
+            b"12",
+            b"",
+            b"4294967296\n",
+            b"12345678901\n",
+        ] {
+            atomic(d.path(), "epoch", bad).unwrap();
+            assert!(epoch(d.path(), 1_000).is_err(), "{bad:?}");
+        }
+        atomic(d.path(), "epoch", format!("{}\n", u32::MAX).as_bytes()).unwrap();
+        assert_eq!(epoch(d.path(), 1_000), Err("epoch exhausted".into()));
+    }
+    #[test]
+    fn restart_raises_the_epoch() {
+        use rtsk_core::{
+            id::hex,
+            manifest::{Manifest, Member},
+        };
+        let d = tempfile::tempdir().unwrap();
+        let k = |b| ed25519_dalek::SigningKey::from_bytes(&[b; 32]);
+        let member = |b, port| Member {
+            key: hex(k(b).verifying_key().as_bytes()),
+            name: format!("n{b}"),
+            tags: vec![],
+            addr: vec![SocketAddr::from(([127, 0, 0, 1], port))],
+            accept_to: vec![],
+        };
+        let m = Manifest {
+            v: 1,
+            network: "epoch".into(),
+            serial: 1,
+            root_keys: vec![hex(k(9).verifying_key().as_bytes())],
+            nodes: vec![member(1, 7401), member(2, 7402)],
+        };
+        let data = d.path().join("data");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("manifest"), m.sign(&k(9)).unwrap()).unwrap();
+        let key = d.path().join("node.key");
+        fs::write(&key, format!("{}\n", hex(&k(1).to_bytes()))).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let c: Config = serde_json::from_value(json!({"root_keys":m.root_keys,
+            "key":key,"data":data,"listen":["127.0.0.1:7401"]}))
+        .unwrap();
+        // The epoch of the first datagrams sent after a start.
+        let first = || {
+            let mut n = boot(&c).unwrap();
+            let bound = n.db.reserve().unwrap();
+            n.reserved(now(), bound);
+            let epochs: Vec<u32> = (n.out.iter())
+                .filter_map(|x| match x {
+                    Command::SendUdp(_, b) => {
+                        Some(u32::from_be_bytes(b[18..22].try_into().unwrap()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(!epochs.is_empty() && epochs.iter().all(|e| *e == epochs[0]));
+            let saved = fs::read_to_string(data.join("epoch")).unwrap();
+            assert_eq!(saved, format!("{}\n", epochs[0]));
+            epochs[0]
+        };
+        // Two starts within one second on one data directory still rise.
+        let a = first();
+        let b = first();
+        assert!(b > a && a as u64 >= now() / 1000 - 5);
+        // A lost data directory falls back to the clock, which has passed
+        // the last epoch once a second has gone by.
+        for f in ["epoch", "seq", "snapshot"] {
+            let _ = fs::remove_file(data.join(f));
+        }
+        let lost = epoch(&data, now() + 2_000).unwrap();
+        assert!(lost > b);
+        // A corrupt epoch file stops the start with a clear message.
+        atomic(&data, "epoch", b"junk\n").unwrap();
+        assert_eq!(boot(&c).err().unwrap(), "invalid epoch file");
+    }
 }
 fn atomic(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
     atomic_write(dir, name, |f| f.write_all(data))
@@ -164,6 +257,27 @@ fn bound(dir: &Path) -> Result<u64> {
         .and_then(|s| s.trim_end().parse().ok())
         .filter(|v| *v > 0)
         .ok_or_else(|| "invalid sequence file".into())
+}
+/// The own epoch of this start: above the saved one and at least Unix
+/// seconds, so it rises across restarts and, as long as the clock has passed
+/// the last epoch, after a lost data directory. Synced before any datagram.
+fn epoch(dir: &Path, now: u64) -> Result<u32> {
+    let p = dir.join("epoch");
+    let saved: u32 = if p.try_exists().map_err(err)? {
+        std::str::from_utf8(&keys::limited(&p, 11)?)
+            .ok()
+            .and_then(|s| s.strip_suffix('\n')?.parse().ok())
+            .filter(|v| *v > 0)
+            .ok_or("invalid epoch file")?
+    } else {
+        0
+    };
+    let next = u32::try_from(now / 1000)
+        .ok()
+        .and_then(|t| saved.checked_add(1).map(|s| s.max(t)))
+        .ok_or("epoch exhausted")?;
+    atomic(dir, "epoch", format!("{next}\n").as_bytes())?;
+    Ok(next)
 }
 const ROOTS: &str = "trusted-roots.json";
 fn persist(node: &Node, c: &Config) -> Result<()> {
@@ -485,7 +599,9 @@ fn boot(c: &Config) -> Result<Node> {
         key: keys::read(&c.key)?,
         roots,
         mtu: c.mtu,
-        epoch: u32::from_be_bytes(keys::random()?),
+        // Peers require a higher epoch of every restart (a lower one is a
+        // replay), also of one within the same second.
+        epoch: epoch(&c.data, now())?,
         addrs: c.addrs()?,
         bootstrap: c.bootstrap.clone(),
         prefer: c.prefer.clone(),
@@ -558,12 +674,6 @@ async fn main_loop(c: Config) -> Result<()> {
     let mut stop = signal(SignalKind::terminate()).map_err(err)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(err)?;
     let mut n = boot(&c)?;
-    if c.plain_network {
-        c.log.write(
-            "warn",
-            json!({"event":"plain_network","reason":"test mode"}),
-        )
-    }
     if c.mqtt.users.is_empty() {
         c.log
             .write("warn", json!({"event":"mqtt","reason":"no users"}))

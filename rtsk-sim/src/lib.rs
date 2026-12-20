@@ -62,7 +62,8 @@ pub struct Observations {
     /// First delivery to the local subscriber interface per record hash.
     pub deliveries: BTreeMap<(usize, Id), Time>,
     pub manifests: BTreeMap<(usize, u64), Time>,
-    pub bytes: Vec<[u64; 8]>,
+    /// Bytes sent per node, indexed by datagram type.
+    pub bytes: Vec<[u64; 9]>,
     pub max_queue: Vec<usize>,
     pub input_drops: Vec<u64>,
     pub logs: Vec<serde_json::Value>,
@@ -93,6 +94,8 @@ struct Slot {
     bps: u64,
     wire_us: u64,
     mtu: usize,
+    /// The saved epoch (`<data>/epoch`), lost with the data directory.
+    epoch: u32,
 }
 pub enum Action {
     Load(usize, Vec<u8>),
@@ -157,7 +160,7 @@ impl Sim {
         let signed = manifest(n).sign(&root()).unwrap();
         let mut sim = Self {
             obs: Observations {
-                bytes: vec![[0; 8]; n],
+                bytes: vec![[0; 9]; n],
                 max_queue: vec![0; n],
                 input_drops: vec![0; n],
                 ..Default::default()
@@ -176,6 +179,7 @@ impl Sim {
                     bps: 0,
                     wire_us: 0,
                     mtu: 1200,
+                    epoch: 0,
                 })
                 .collect(),
             bad: vec![vec![false; n]; n],
@@ -228,12 +232,16 @@ impl Sim {
         let now = self.time(i);
         let s = &mut self.slots[i];
         if lost {
-            s.bound = 0
+            s.bound = 0;
+            s.epoch = 0
         }
+        // As the product: above the saved epoch and at least the seconds of
+        // the node's clock; peers restore their epochs from the snapshot.
+        s.epoch = (s.epoch + 1).max((now / 1000) as u32);
         let cfg = Config {
             key: key(i),
             roots: vec![hex(root().verifying_key().as_bytes())],
-            epoch: self.rng.next_u64() as u32,
+            epoch: s.epoch,
             mtu: s.mtu,
             addrs: vec![s.addr],
             bootstrap: vec![addr(0)],

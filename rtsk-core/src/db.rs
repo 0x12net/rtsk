@@ -21,6 +21,9 @@ pub struct Db {
     pub members: BTreeMap<Id, Member>,
     pub applied: BTreeMap<Topic, u64>,
     pub shadow: BTreeMap<String, u64>,
+    /// Highest epoch and counter seen per member, kept in the snapshot so
+    /// that a restarted node still refuses lower ones (D-17).
+    pub epochs: BTreeMap<Id, (u32, u64)>,
     pub clones: u64,
     pub next: u64,
     pub bound: u64,
@@ -39,6 +42,7 @@ impl Db {
             members: Default::default(),
             shadow: Default::default(),
             applied: Default::default(),
+            epochs: Default::default(),
             clones: 0,
             next: 1,
             bound: 1,
@@ -75,6 +79,8 @@ impl Db {
                     .any(|k| unhex(k).is_ok_and(|b| id(&b) == *a))
         });
         self.applied.retain(|(a, _), _| keep(a));
+        let members = &self.members;
+        self.epochs.retain(|a, _| members.contains_key(a));
         if !active {
             self.shadow.clear()
         }

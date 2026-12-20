@@ -68,12 +68,20 @@ fn c8_unknown_source() {
     )
     .unwrap();
     let msg = rtsk_core::wire::Msg::Rec(1, 0, vec![r.raw.to_vec()]);
-    for (source, sender) in [
-        (s.addr(0), s.id(2)),
-        (([10, 0, 0, 128], 7400).into(), s.id(2)),
-        (s.addr(2), [42; 16]),
+    // Pair keys that are not node 2's key for node 1: node 0's for node 1,
+    // node 2's for node 0, and none.
+    let pair = |a: usize, b: usize| {
+        let s = rtsk_core::pair::shared(&key(a), &key(b).verifying_key()).unwrap();
+        let id = |i| id(key(i).verifying_key().as_bytes());
+        rtsk_core::pair::key(&s, id(a), id(b))
+    };
+    for (source, sender, k) in [
+        (s.addr(2), s.id(2), pair(0, 1)),
+        (s.addr(0), s.id(2), pair(2, 0)),
+        (([10, 0, 0, 128], 7400).into(), s.id(2), [0; 32]),
+        (s.addr(2), [42; 16], pair(2, 1)),
     ] {
-        s.udp(1, source, &msg.encode(sender, 17));
+        s.udp(1, source, &msg.encode(sender, u32::MAX, 1, &k));
     }
     assert_eq!(s.node(1).snapshot(), snapshot);
 }

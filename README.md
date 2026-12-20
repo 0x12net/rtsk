@@ -1,6 +1,6 @@
 # rtsk
 
-A Linux state broker for servers and IoT devices. Every node keeps the latest signed values and serves local MQTT 5.0 clients. Provide mutually reachable UDP endpoints on a private network that encrypts peer traffic and authenticates packet source addresses. Configure the endpoints in rtsk and manage the network separately. Restrict MQTT to trusted local clients.
+A Linux state broker for servers and IoT devices. Every node keeps the latest signed values and serves local MQTT 5.0 clients. Provide mutually reachable UDP endpoints. rtsk authenticates every datagram between members itself but does not encrypt: use a private network or an overlay that encrypts peer traffic when values must stay confidential. Configure the endpoints in rtsk and manage the network separately. Restrict MQTT to trusted local clients.
 
 [Requirements](docs/REQUIREMENTS.md) · [Protocol](docs/PROTOCOL.md) · [MQTT](docs/MQTT.md) · [Verification and limits](docs/VALIDATION.md) · [Stand](stand/README.md)
 
@@ -14,7 +14,7 @@ Allow room for the whole network database and snapshot loading. A full 30-author
 
 ## Create a network
 
-On the administrator host, replace the example addresses with reachable overlay addresses.
+On the administrator host, replace the example addresses with reachable addresses, on the overlay if one encrypts the traffic.
 
 ```sh
 rtsk admin init --network plant
@@ -39,7 +39,6 @@ listen: ["[::]:7400"]
 advertise: ["[fd12::2]:7400"]
 prefer: ["fd00::/8"]
 mtu: 1200
-plain_network: false
 snapshot_period: 5m
 mqtt:
   listen: ["127.0.0.1:1883"]
@@ -53,7 +52,7 @@ mqtt:
 log: {level: info, format: text}
 ```
 
-Use concrete bootstrap and advertised addresses. Omit advertise for automatic selection. MTU is the largest UDP payload this node sends and is published in its status (576–65000); each peer is sent at most the smaller of both values, and every node accepts datagrams up to 65000 bytes. Reserve plain_network for isolated tests. Run `rtsk check`, then `rtsk run`. Check `rtsk status` from the same directory. Logs go to stderr. Use json format for merging by timestamp with scripts/merge-logs.py. Stop with SIGINT or SIGTERM and allow 25 seconds for the snapshot. Preserve data including seq on restarts.
+Use concrete bootstrap and advertised addresses. Omit advertise for automatic selection. MTU is the largest UDP payload this node sends and is published in its status (576–65000); each peer is sent at most the smaller of both values, and every node accepts datagrams up to 65000 bytes. Run `rtsk check`, then `rtsk run`. Check `rtsk status` from the same directory. Logs go to stderr. Use json format for merging by timestamp with scripts/merge-logs.py. Stop with SIGINT or SIGTERM and allow 25 seconds for the snapshot. The data directory holds manifest, trusted-roots.json, snapshot (which also keeps the highest epoch seen of each member), seq (the sequence reservation), epoch (the datagram epoch of the last start) and control.sock. Preserve data including seq and epoch on restarts: a node that lost its epoch relies on its clock having passed the old one, and until then peers refuse its datagrams as replays.
 
 ### Verify replication
 
@@ -64,10 +63,10 @@ Use an MQTT 5 client and an account with appropriate permissions. On pump, subsc
 After each edit run `rtsk admin sign`, copy rtsk-admin/manifest.signed to one current member and run `rtsk manifest load manifest.signed` there. Check the manifest serial in each member's _node status.
 
 - To add a member repeat add-node, sign and distribute, then issue its invite with a reachable existing bootstrap and join it.
-- To revoke a device run `rtsk admin remove-node pump`, sign and distribute. Removal clears direct references to its name or ID from rules. Revoke overlay access too.
+- To revoke a device run `rtsk admin remove-node pump`, sign and distribute. Removal clears direct references to its name or ID from rules. If an overlay carries the traffic, revoke the device's overlay access too.
 - To replace a device key revoke the old identity and add the replacement with a fresh key. If reusing the name, archive its old keys/NAME.key offline before using --generate-key again. Recreate its rules and join into a fresh directory.
 - To rotate roots run `rtsk admin add-root` and sign with `--root rtsk-admin/root-1.key`. Distribute and verify every node has both roots. Then run `rtsk admin remove-root OLD_PUBLIC_KEY`, sign with the new root and distribute again. Re-enroll nodes that missed the first step.
-- To change overlay bring up both networks, add new addresses to manifest.yaml, sign and distribute. Update advertise, bootstrap, listen and prefer on each host and restart one at a time. Verify reachability and matching serials before removing old endpoints and retiring the old overlay.
+- To move to another network or overlay bring up both networks, add new addresses to manifest.yaml, sign and distribute. Update advertise, bootstrap, listen and prefer on each host and restart one at a time. Verify reachability and matching serials before removing old endpoints and retiring the old network.
 
 ### Restore the administrator directory
 

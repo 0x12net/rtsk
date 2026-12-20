@@ -62,7 +62,6 @@ def issue(i):
     with conf(i).open("a") as out:
         out.write(f"""
 listen: ['{endpoints[i]}']
-plain_network: {str(not args.overlay).lower()}
 snapshot_period: {'5m' if args.test in ('weak','join','mixed') else '5s'}
 mqtt:
   users:
@@ -294,6 +293,108 @@ def mixed_stats(receipts,bulk,small):
                 p99_ms=times[ceil(len(times)*.99)-1] if times else None)
 
 
+def drops(nodes):
+    reasons=("mac","replay","member","format","version")
+    return {i:{r:status_of(i)["diag"].get(f"drop.{r}",0) for r in reasons} for i in nodes}
+
+
+def accounted(before, expect, rounds=1):
+    """Every forged and replayed datagram was dropped for its reason; the
+    control node, which got none, dropped nothing."""
+    after=drops(before)
+    for i in before:
+        delta={r:after[i][r]-before[i][r] for r in after[i]}
+        want={r:expect.get(i,{}).get(r,0)*rounds for r in delta}
+        if delta!=want:
+            raise RuntimeError(f"node {i} dropped {delta}, expected {want}")
+    return {r:sum(after[i][r]-before[i][r] for i in before) for r in after[1]}
+
+
+def retained(i, reference):
+    """A new subscriber on node i gets exactly the published values."""
+    path=Path(ctl("exec",i,"--bg","--",BENCH,"sub").split(" log ",1)[1].strip())
+    deadline=time.monotonic()+30
+    while time.monotonic()<deadline:
+        stamps={}
+        latencies(path,stamps)
+        if len(stamps)>=len(reference):
+            break
+        time.sleep(.2)
+    values={k:v[0] for k,v in stamps.items()}
+    if values!=reference:
+        raise RuntimeError(f"node {i} replays other values than published")
+
+
+def spoof(n):
+    """Attack every member but the control node 1 from an outsider on the bridge."""
+    from spoof import plan
+    nodes=range(1,n+1)
+    evil=f"10.77.0.{n+1}"
+    ip={i:endpoints[i].rsplit(":",1)[0] for i in nodes}
+    member={i:bytes.fromhex(ids[i]) for i in nodes}
+    seen=run/"attacker.jsonl"
+    listener=ctl("exec",n+1,"--bg","--","python3",HERE/"spoof.py","listen",seen,evil).split()[1]
+
+    def attack(until, name):
+        """Rounds three seconds apart until `until`, at least one."""
+        packets,expect=plan(captured,ip,member,range(2,n+1),evil)
+        path=run/f"{name}.json"
+        path.write_text(json.dumps(packets))
+        before=drops(nodes)
+        rounds=0
+        while not rounds or time.monotonic()<until:
+            ctl("exec",n+1,"--","python3",HERE/"spoof.py","send",path)
+            rounds+=1
+            time.sleep(3)
+        total=accounted(before,expect,rounds)
+        print(f"{name}: {rounds} x {len(packets)} datagrams, drops {json.dumps(total)}",flush=True)
+
+    # Capture the first two publications of every node from the bridge.
+    ctl("exec","hub","--bg","--","python3",HERE/"spoof.py","capture",run/"capture.jsonl",14)
+    time.sleep(1)
+    began=time.monotonic()
+    for i in nodes:
+        publish(i,args.samples,10000,512)
+    time.sleep(max(0,began+14-time.monotonic()))
+    captured=[json.loads(line) for line in (run/"capture.jsonl").read_text().splitlines()]
+    captured_at=max(p["t"] for p in captured)
+    print(f"captured {len(captured)} datagrams between members",flush=True)
+    # Attack until the last publication, then require the pilot delay.
+    attack(began+10*(args.samples-1),"live")
+    check(args.samples,nodes,max(0,began+10*(args.samples-1)+75-time.monotonic()),100,.99)
+    converged(nodes,time.monotonic()+60)
+    reference={}
+    for path in logs.values():
+        stamps={}
+        latencies(path,stamps)
+        for k,v in stamps.items():
+            if reference.setdefault(k,v[0])!=v[0]:
+                raise RuntimeError(f"subscribers disagree on {k}")
+    # Restart the last node from a snapshot taken after the capture.
+    deadline=time.monotonic()+30
+    while (status_of(n)["snapshot"]["last_success_ms"] or 0)<=captured_at*1000:
+        if time.monotonic()>deadline:
+            raise RuntimeError("no snapshot after the capture")
+        time.sleep(.5)
+    stop(n,True)
+    start(n)
+    watch(n)
+    readiness(nodes)
+    attack(0,"restarted")
+    converged(nodes,time.monotonic()+60)
+    counts={status_of(i)["records"] for i in nodes}
+    if len(counts)!=1:
+        raise RuntimeError(f"record counts differ: {counts}")
+    for i in nodes:
+        retained(i,reference)
+    print(f"{len(reference)} values replay unchanged at {n} subscribers")
+    ctl("jobkill",listener)
+    replies=[json.loads(line) for line in seen.read_text().splitlines()] if seen.exists() else []
+    print(f"datagrams to the attacker: {len(replies)}")
+    if replies:
+        raise RuntimeError(f"members sent to the attacker: {replies[:5]}")
+
+
 def scenario():
     test=args.test
     n=args.nodes+int(test=="join")
@@ -320,6 +421,8 @@ def scenario():
     readiness(initial)
     if test=="mixed":
         return mixed(n)
+    if test=="spoof":
+        return spoof(n)
     if test=="partition":
         ctl("split",f"1-{n//2}")
     elif test=="lte":
@@ -463,12 +566,18 @@ def scenario():
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
-    p.add_argument("test",choices="delivery subs partition restart coldstart join revoke rotate addrchange lte weak mixed".split())
-    p.add_argument("--nodes",type=int,default=30,choices=range(3,31))
-    p.add_argument("--samples",type=int,default=3)
+    p.add_argument("test",choices="delivery subs partition restart coldstart join revoke rotate addrchange lte weak mixed spoof".split())
+    p.add_argument("--nodes",type=int,choices=range(3,31),help="members (5 for spoof, else 30)")
+    p.add_argument("--samples",type=int,help="publications per node (12 for spoof, else 3)")
     p.add_argument("--loss",type=int,default=0)
     p.add_argument("--overlay",action="store_true",help="use the configured external overlay")
     args=p.parse_args()
+    spoofing=args.test=="spoof"
+    args.nodes=args.nodes or (5 if spoofing else 30)
+    args.samples=args.samples or (12 if spoofing else 3)
+    if spoofing and (args.loss or args.overlay):
+        # A replayed datagram whose original was lost is a first delivery.
+        p.error("spoof runs on the plain bridge without loss")
     if not 1<=args.samples<=255:
         p.error("--samples must be 1..255 to stay within topic quota")
     os.umask(0o077)
@@ -487,7 +596,8 @@ if __name__=="__main__":
         opts.extend(overlay_options())
     else:
         opts.append("--no-start")
-    ctl("up",args.nodes+int(args.test=="join"),*opts)
+    # join adds a member; spoof attacks from a namespace without a node.
+    ctl("up",args.nodes+int(args.test in ("join","spoof")),*opts)
     try:
         if args.test in ("weak","mixed"):
             ctl("cpu",args.nodes,20)

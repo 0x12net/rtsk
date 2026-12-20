@@ -1,14 +1,14 @@
 # Replicated state
 
-Linux nodes on a private authenticated overlay keep a full copy of current values. Each node serves local [MQTT clients](MQTT.md). The overlay encrypts peer traffic and authenticates source addresses. Only tests may use plain networking. The pilot targets 2–30 nodes at up to one change per ten seconds per node. The same deterministic core consumes timed events in simulation and production. Disk, sockets, randomness and clocks belong to the host.
+Linux nodes keep a full copy of current values. Each node serves local [MQTT clients](MQTT.md). rtsk authenticates every datagram between members with a pair MAC, a counter and an epoch against replay, so the source address identifies nobody and members may roam ([datagram authentication](PROTOCOL.md#datagram-authentication)). The protocol does not encrypt: an overlay or a private network adds confidentiality only. The pilot targets 2–30 nodes at up to one change per ten seconds per node. The same deterministic core consumes timed events in simulation and production. Disk, sockets, randomness and clocks belong to the host.
 
 ## Authority
 
 An Ed25519 public key is 32 bytes (64 hex digits). Its ID is the first 16 bytes of BLAKE3(public key), printed as lowercase hex. A root signs membership and never acts as a node. A member signs only its own records. See [formats and exchanges](PROTOCOL.md).
 
-Accept a manifest only from a configured root initially, then from a current root (drop reason `root`). Verify the signature and schema (`manifest`). Require increasing serial (`stale`). For different bytes at equal serial the smaller record hash wins. Install the new roots, purge removed roots' manifests, purge departed authors' records, watermarks and peer state. Persist immediately by atomic replacement, push to all members, send once to removed peers at their last addresses, update named subscriptions and publish status. Log network and serial at info.
+Accept a manifest only from a configured root initially, then from a current root (drop reason `root`). Verify the signature and schema (`manifest`). Require increasing serial (`stale`). For different bytes at equal serial the smaller record hash wins. Install the new roots, purge removed roots' manifests, purge departed authors' records, watermarks and peer state. Persist immediately by atomic replacement, push to all members, deliver it to each removed member at its last route under the previous pair key with the usual retries, update named subscriptions and publish status. Log network and serial at info.
 
-An excluded node retains only manifests and its sequence counter, clears watermarks, stops writing, logs membership errors and probes last peers and bootstrap addresses with periodic SUM. It accepts only manifests and rejoins with an empty base.
+An excluded node retains only manifests and its sequence counter, clears watermarks, stops writing, logs membership errors and probes last peers with periodic SUM and bootstrap addresses with HELLO. Members do not answer it. It accepts only manifests, from authenticated REC and FRAG of members of its stored manifest, acknowledges them and rejoins with an empty base when a manifest names it again. A removed member that restarts while its removal is pending gets the manifest again, once. One that stays offline until every member's retries run out is not told: it keeps the old manifest and writing locally, members drop its datagrams without reply and it logs them as down, until the operator loads the new manifest on it.
 
 ## Records and lifetime
 
@@ -30,7 +30,7 @@ For a write from A to B, A publishes its own `_to/<B>/<path>`. Service targets a
 
 ## Acceptance targets
 
-C7 and C8 are excluded from release acceptance. Their original definitions are retained below for reference.
+C7 is excluded from release acceptance. Its original definition is retained below for reference.
 
 | ID | Test |
 |---|---|
@@ -53,38 +53,38 @@ outgoing UDP payload bytes per node over one simulated minute after five
 seconds of warm-up. Seed 43, 30 nodes, 5% independent loss, delay from 1
 to 20 ms, 128-byte values, six publications per node. Counts include retries.
 
-|Node|REC|FRAG|ACK|SUM|SUMFULL|WANT|DONE|Total|
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-|0|64870|0|6210|2280|3072|0|0|76432|
-|1|63858|0|6360|2204|5376|0|0|77798|
-|2|63390|0|6390|2204|4608|0|0|76592|
-|3|64188|0|6450|2204|4608|0|0|77450|
-|4|62964|0|6420|2204|1536|0|0|73124|
-|5|64656|0|6240|2204|3072|100|0|76272|
-|6|63762|0|6270|2204|3840|0|186|76262|
-|7|65172|0|6480|2204|8448|0|0|82304|
-|8|63858|0|6330|2204|4608|0|0|77000|
-|9|64932|0|6450|2204|4608|0|0|78194|
-|10|65962|0|6210|2204|3840|0|0|78216|
-|11|65300|0|6270|2204|1536|0|0|75310|
-|12|65533|0|6420|2204|5376|0|0|79533|
-|13|64172|0|6450|2204|3072|0|62|75960|
-|14|66526|0|6630|1102|3840|0|62|78160|
-|15|63608|0|6420|2204|2304|0|0|74536|
-|16|66477|0|6240|2204|3840|0|0|78761|
-|17|65116|0|6600|1102|3840|0|0|76658|
-|18|63228|0|6270|2204|3840|50|0|75592|
-|19|65631|0|6390|2204|4608|0|0|78833|
-|20|66244|0|6420|2204|3072|0|0|77940|
-|21|65778|0|6450|2204|4608|0|0|79040|
-|22|63792|0|6390|2204|6144|0|0|78530|
-|23|64405|0|6330|2204|2304|50|0|75293|
-|24|62946|0|6360|2204|6912|0|0|78422|
-|25|64931|0|6390|2204|3072|0|62|76659|
-|26|64638|0|6300|2204|3072|0|0|76214|
-|27|65300|0|6240|2204|3840|0|0|77584|
-|28|64356|0|6300|2204|3840|50|0|76750|
-|29|65018|0|6390|1102|3840|0|0|76350|
+|Node|REC|FRAG|ACK|SUM|SUMFULL|WANT|DONE|HELLO|Total|
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|0|74971|0|14016|3596|24600|2220|946|0|120349|
+|1|134327|0|14850|3596|32016|2220|8428|0|195437|
+|2|90262|0|13404|3596|25056|2220|2924|0|137462|
+|3|91098|0|13992|3596|26472|2220|2838|0|140216|
+|4|94370|0|13608|3596|30720|2220|3268|0|147782|
+|5|105355|0|13578|3596|33192|2220|5074|0|163015|
+|6|72457|0|13674|3596|22656|2220|688|0|115291|
+|7|78275|0|13938|3596|20856|2294|688|0|119647|
+|8|72149|0|13302|1798|19656|2146|430|0|109481|
+|9|103363|0|13572|3596|22992|2220|4558|0|150301|
+|10|131275|0|15180|3596|31440|2294|8256|0|192041|
+|11|101332|0|14742|3596|30672|2368|4214|0|156924|
+|12|100751|0|13518|3596|31992|2146|4042|0|156045|
+|13|104770|0|13194|3596|29256|2146|4644|0|157606|
+|14|95042|0|14634|3596|35448|2220|3182|0|154122|
+|15|75526|0|13296|1798|21024|2146|688|0|114478|
+|16|79841|0|14058|3596|23736|2220|1118|0|124569|
+|17|120763|0|14472|3596|28488|2294|7052|0|176665|
+|18|79168|0|13146|1798|19152|2146|774|0|116184|
+|19|110009|0|14526|3596|32736|2294|5418|0|168579|
+|20|83802|0|13902|3596|29328|2146|1720|0|134494|
+|21|75497|0|13398|3596|18096|2146|602|0|113335|
+|22|79718|0|13614|3596|22776|2368|1118|0|123190|
+|23|98825|0|13296|3596|28104|2220|4042|0|150083|
+|24|76630|0|13830|3596|30192|2220|860|0|127328|
+|25|76848|0|12912|1798|21504|2146|774|0|115982|
+|26|79691|0|13242|1798|22800|2146|1290|0|120967|
+|27|80984|0|13470|3596|26136|2220|1806|0|128212|
+|28|74701|0|13032|3596|20304|2220|602|0|114455|
+|29|75949|0|13824|3596|28608|2294|602|0|124873|
 
 ## Remote write refusals and replay
 

@@ -12,6 +12,7 @@ pub mod frag;
 pub mod id;
 pub mod manifest;
 pub mod node;
+pub mod pair;
 pub mod peer;
 pub mod record;
 pub mod snapshot;

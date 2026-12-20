@@ -5,6 +5,7 @@ use rtsk_core::{
     db::Db,
     id::hex,
     manifest::{Manifest, Member},
+    pair,
     record::{Record, Write},
     wire::Msg,
 };
@@ -113,7 +114,7 @@ fn full_snapshot() {
     fs::write(&seed, format!("{}\n", hex(&keys[0].to_bytes()))).unwrap();
     fs::set_permissions(seed, fs::Permissions::from_mode(0o600)).unwrap();
     let dst = sockets.remove(0).local_addr().unwrap();
-    let cfg = serde_json::json!({"listen":[dst],"root_keys":m.root_keys,"plain_network":true,"snapshot_period":"4s","mqtt":{"listen":[]}});
+    let cfg = serde_json::json!({"listen":[dst],"root_keys":m.root_keys,"snapshot_period":"4s","mqtt":{"listen":[]}});
     fs::write(path.join("rtsk.yaml"), cfg.to_string()).unwrap();
     let start = Instant::now();
     let mut child = Process(
@@ -155,13 +156,18 @@ fn full_snapshot() {
     let initial = cpu(pid);
     for (i, socket) in sockets.iter().enumerate() {
         let r = sign(&keys[i + 1], 6, "sample", &[1; 128]);
-        let msg = Msg::Rec(1, 0, vec![r.raw.to_vec()]).encode(r.author, 1);
+        let s = pair::shared(&keys[i + 1], &keys[0].verifying_key()).unwrap();
+        let k = pair::key(&s, r.author, own);
+        let msg = Msg::Rec(1, 0, vec![r.raw.to_vec()]).encode(r.author, 1, 1, &k);
         socket.send_to(&msg, dst).unwrap();
         sleep(Duration::from_secs_f64(10. / 29.));
     }
     let usage = 100. * (cpu(pid) - initial) as f64 / hz / t.elapsed().as_secs_f64();
     // Each simulated author must have received the acknowledgement for its update.
-    for socket in &sockets {
+    for (i, socket) in sockets.iter().enumerate() {
+        let author = rtsk_core::id::id(keys[i + 1].verifying_key().as_bytes());
+        let s = pair::shared(&keys[i + 1], &keys[0].verifying_key()).unwrap();
+        let k = pair::key(&s, own, author);
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -169,7 +175,7 @@ fn full_snapshot() {
         loop {
             let (n, src) = socket.recv_from(&mut buf).unwrap();
             assert_eq!(src, dst);
-            let (sender, _, msg) = Msg::parse(&buf[..n], 1200).unwrap();
+            let ((sender, ..), msg) = Msg::parse(&buf[..n], 1200, |_| Some(k)).unwrap();
             assert_eq!(sender, own);
             if let Msg::Ack(ranges, _) = msg {
                 assert!(ranges.contains(&(1, 1)));

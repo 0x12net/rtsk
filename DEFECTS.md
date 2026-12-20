@@ -15,3 +15,7 @@ Format:
 ```
 
 ---
+
+## D-01 [ ] build: MIPS sysroot unavailable
+- found: 2026-12-20, task 1.4 | repro: MIPS command in README with rust-lld
+- expected / actual: nightly builds std, link fails without target libc and libgcc_s

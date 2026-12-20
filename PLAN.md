@@ -9,7 +9,19 @@ Status: `[ ]` todo, `[~]` doing, `[x]` done, `[!]` blocked (say why).
 
 ## Current
 
-No block is open.
+## Block 1. Preconditions (owner plan)
+
+- [x] 1.2 Write requirements, protocol, MQTT and operator docs
+  - do: resolve references and translate
+  - check: lint and review
+- [!] 1.3 Overlay measurements pending the namespace stand
+  - do: run isolated overlay trials
+  - check: RSS, CPU, latency and source filtering
+- [!] 1.4 ARM builds passed, MIPS needs a sysroot (D-01)
+  - do: compile ARM and MIPS binaries
+  - check: inspect ELF targets
+
+**Acceptance:** checks, measurement table and cross builds.
 
 ## Backlog
 

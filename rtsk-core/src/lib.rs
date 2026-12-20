@@ -8,7 +8,11 @@
 //!
 pub mod consts;
 pub mod db;
+pub mod frag;
 pub mod id;
 pub mod manifest;
+pub mod node;
+pub mod peer;
 pub mod record;
 pub mod snapshot;
+pub mod wire;

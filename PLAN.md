@@ -21,9 +21,6 @@ when it starts.
    `MQTT.md`: plan 10; `README.md`); overlay measurements on the mb stand
    (yggtail and tailscaled under the weak device's limits, `OVERLAY.md`);
    cross builds for aarch64, armv7 and MIPS musl.
-3. **Protocol and delivery** (plan 6, 7, 8, 9, 13): wire messages,
-   per-peer reliability and fragments, direct push, anti-entropy,
-   addresses, start, P4, core log events.
 4. **Simulator** (plan 15): `rtsk-sim`, determinism, heavy scenarios,
    traffic table.
 5. **MQTT** (plan 10): MQTT 5.0 from `mb-mqtt`, topic and name mapping,

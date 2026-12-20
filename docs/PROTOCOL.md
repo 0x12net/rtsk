@@ -69,3 +69,9 @@ Snapshot contains ASCII RTSKSNAP, version byte 1, counted author marks, counted 
 Start sequence at saved exclusive bound or, if absent, max(highest local sequence + 1, Unix milliseconds). Persist and fsync a raised bound in SEQ_BLOCK steps (1024) before issuing any sequence beyond the reservation.
 
 Control uses one line per Unix stream on control.sock (0600). Requests are `status` or `manifest-load BASE64`. Replies are `ok`, `ok JSON` for status, or `err MESSAGE`.
+
+Pages use zero-based numbering. Treat missing authors as zero once every page has arrived. Accept DONE only for the outstanding peer, author and starting mark, with no incomplete records. A verified record can raise the upper bound from an earlier summary. Reassemble out of order using a byte buffer and coverage bitmap, charging both to the memory limit. On recovery from down, resend already numbered packets to fill gaps in the receive window. Unsent jobs are discarded on down.
+
+A bootstrap endpoint with no known member mapping also receives the initial signed status with message number zero. Only the sender's own status and root-signed manifests can use this unacknowledged route. Accept a change to an unknown endpoint only after checking the sender's signed status.
+
+Snapshot records begin with the active signed manifest. Each applied entry contains source ID, path length (u16), UTF-8 path and source sequence (u64). Selector strings that parse as an ID are resolved as IDs before names.

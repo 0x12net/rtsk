@@ -51,7 +51,7 @@ impl Db {
     pub fn get(&self, a: Id, p: &str) -> Option<&Record> {
         self.records.get(&(a, p.into()))
     }
-    fn refresh(&mut self) {
+    pub(crate) fn refresh(&mut self) {
         self.members = self
             .manifest
             .nodes

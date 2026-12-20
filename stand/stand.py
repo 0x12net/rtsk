@@ -585,6 +585,19 @@ table {'inet' if self.ipv6 else 'ip'} stand_nat {{
             pass
         return None
 
+    def memory_usage(self, nd):
+        """Cgroup bytes. Peak files are optional on older kernels."""
+        usage = {}
+        if self.cg and str(nd.id) == os.getenv('WEAK_NODE'):
+            for key in ('max', 'current', 'peak', 'swap.current', 'swap.peak'):
+                try:
+                    with open(os.path.join(self.node_cg(nd), 'memory.' + key)) as f:
+                        value = f.read().strip()
+                        usage[key] = int(value) if value.isdigit() else value
+                except FileNotFoundError:
+                    pass
+        return usage
+
     def set_netem(self, ids, direction, tokens):
         off = tokens in (['off'], ['none'], [])
         args = None if off else netem_args(tokens)
@@ -732,6 +745,7 @@ table inet stand_fw {{
                          'starts': nd.starts, 'last_exit': nd.last_exit,
                          'netem_in': nd.netem['in'], 'netem_out': nd.netem['out'],
                          'cpu': nd.cpu, 'cpu_usec': self.cpu_usec(nd),
+                         'memory': self.memory_usage(nd),
                          'data': nd.data, 'log': nd.log})
         return {'run': self.run, 'n': len(self.nodes), 'nodes': rows,
                 'blocked': sorted(self.blocked),

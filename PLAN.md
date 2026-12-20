@@ -24,7 +24,22 @@ Record device constraints, procedures and outstanding acceptance checks.
 
 ## Outstanding prerequisites
 
-- [!] 1.3 Validate overlay source rejection in a live trial. Optional Tailscale and Headscale binaries are unavailable.
+- [!] 1.3 Forwarding ACL namespace regression passed. Live receive-side source binding across the tunnel is outstanding.
 - [x] 1.4 Verified the Linux ARM64 cross-build.
-- [!] 7.4 Optional Tailscale stand mode needs external binaries.
+- [x] 7.4 Isolated native TUN mode with Tailscale and Headscale. Broker delivery and overlay source measurements passed.
 - [!] 8.1 Confirm the weak device budget. A full replica exceeds the provisional limit (D-02).
+
+## Follow-up work
+
+- [x] 9.1 Handle zero expiry, P4 property overhead, terminal quota refusals and replay state.
+- [x] 9.2 Make interrupted enrollment recoverable and match advertised addresses to bound sockets.
+- [x] 9.3 Recheck pending MQTT deliveries after membership changes.
+- [x] 10.1 Stream snapshots with shared record buffers and preserve the last good file on write failure.
+- [x] 10.2 Report process, queue, assembly and snapshot metrics through local status.
+- [x] 11.1 Verify payload integrity, timing, convergence and revocation on the stand.
+- [!] 11.2 Run regression, resource, endurance and platform checks and record remaining prerequisites.
+
+Physical ARM64, the deployment memory budget and sustained real-device measurements remain outstanding.
+
+- [!] Tailscale C1 met the deadline for 89/90 publications at 5% loss. C2 passed.
+- [~] A 24-hour native x86-64 process endurance trial is running. Check the endurance-final result before closing 11.2.

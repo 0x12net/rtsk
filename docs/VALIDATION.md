@@ -2,7 +2,7 @@
 
 Use `scripts/check.sh --heavy` for formatting, lint, clippy, workspace tests and the ignored release-mode simulator scenarios. Run `PROPTEST_CASES=100000 cargo test -p rtsk-mqtt` for the longer MQTT parser check. The [namespace stand](../stand/README.md) and [overlay probe](OVERLAY.md) require Linux networking tools.
 
-The regular workspace suite has 81 tests. The release simulator adds 11 ignored scenarios. A separate release diagnostic measures a full replica. The Linux ARM64 build produced a static ELF binary. It has not been run on ARM64 hardware.
+The workspace checks include the release simulator scenarios. A separate release diagnostic measures a full replica. The Linux ARM64 build produced a static ELF binary. It has not been run on ARM64 hardware.
 
 ## Delivery over yggtail
 
@@ -10,16 +10,16 @@ With 30 nodes and no injected loss, all 2610 remote deliveries met the 100 ms de
 
 ## Memory and CPU
 
-The provisional model uses 64 MiB and 20% of one core for the node and overlay together. The application data alone can reach 120 MiB (30 authors × 4 MiB). The current implementation keeps one in-memory copy per record, shared with outgoing queues and MQTT. During snapshot load the source buffer and decoded records overlap. A device with this much RAM cannot keep the database resident. The cgroup can still operate with sufficient swap.
+The provisional model uses 64 MiB and 20% of one core for the node and overlay together. The application data alone can reach 120 MiB (30 authors × 4 MiB). The current implementation keeps one in-memory copy per record, shared with outgoing queues and MQTT. Startup streams one record at a time. A device with this much RAM cannot keep the database resident. The cgroup can still operate with sufficient swap.
 
 To isolate the broker, run `cargo test --release -p rtsk-node --test footprint -- --ignored --nocapture`. This diagnostic starts a real process on loopback with an exact 120 MiB application snapshot, checks the status socket, supplies 29 signed remote updates over ten seconds and verifies acknowledgements. The host has no device memory cap in this trial. It excludes an overlay, active MQTT clients and local publications.
 
 | Measurement | Broker only |
 |---|---:|
-| Process launch through first status response | 188 ms |
-| RSS after the updates | 129200 KiB |
-| Peak RSS from Linux VmHWM | 251316 KiB |
-| Process CPU over 10.01 s | 0.90% of one core |
+| Process launch through first status response | 741 ms |
+| RSS after the updates | 129192 KiB |
+| Peak RSS from Linux VmHWM | 129440 KiB |
+| Process CPU over 10.01 s | 5.68% of one core including periodic snapshots |
 
 Startup includes snapshot verification and file access with a warm filesystem cache. The CPU sample is short and machine dependent. Test the actual deployment with headroom for reassembly, MQTT, snapshots and overlay buffers.
 
@@ -61,3 +61,28 @@ Run `YGGTAIL=/absolute/path/to/yggtail python3 stand/scenario.py weak --nodes 30
 | OOM kills | 0 |
 
 The memory peak can briefly exceed memory.max under reclaim. Swap samples were taken at two-second intervals. This result shows that the workload finished with paging. It does not demonstrate that the workload fits in 64 MiB of physical memory. The plain stand also delivered all 120 large records with swap enabled. Only the overlay trial above kept all four large records per author through the measured pilot phase.
+
+The extended test passed 72 simulated hours. On the plain stand all 1200 publications reached all 30 nodes within six seconds under 5% loss. The full join took 115.407 s with payload verification. Isolated replay took 0.826 s. The 20-node overlay converged after a ten-minute partition. Concurrent 30-node overlay trials missed discovery readiness. Paho 2.1.0 and Mosquitto 2.1.2 passed the external MQTT test.
+
+Sequential yggtail delivery passed with 2610/2610 remote receipts within 100 ms at zero loss and 90/90 publications within six seconds at 5% loss. The sequential 64 MiB weak trial reached discovery, but only 45/120 large records were observed by every subscriber before the fill deadline. C7 is open. The earlier successful weak-device CPU and swap figures above describe the previous build.
+
+## Paired C7 diagnostic
+
+Two sequential 30-node yggtail runs used the same workload and a 20% single-core quota for the last node and its overlay. All 120 large records and 90 pilot updates reached all subscribers in both trials. On node 30, first publication to core store p99 was 20.50 s at 64 MiB and 55.62 s at 384 MiB. Store to MQTT receipt p99 was 217 and 194 ms respectively. All 3600 large-record deliveries matched a store event in each trial. The respective retry counters reached 9408 and 17150. These single trials observed different network behavior.
+
+At 64 MiB the group used up to 123.66 MiB swap and the broker averaged 1.57% of one core during the pilot. At 384 MiB the group peaked at 198.56 MiB with zero swap and the broker averaged 1.03%. The physical deployment budget and sustained hardware measurements remain open.
+
+To collect observations set RTSK_TRACE_STORES=1, MEMORY_MAX in bytes and YGGTAIL when running the weak scenario. Run stand/c7_metrics.py sample RUN SAMPLES during the trial, then stand/c7_metrics.py report RUN SAMPLES after shutdown. Store times use the core event clock with millisecond precision. Subscriber and publisher timestamps share the stand host clock.
+
+## Fresh MQTT updates during repair
+
+On 30 yggtail nodes, node 30 rejoined over a 10 Mbit/s link with 384 MiB shared with its overlay. Fifteen authors supplied 30 large values. Fourteen other authors published 42 small updates during repair. All 30 subscribers received all 72 values in both runs.
+
+| Loss on receiver | Bulk completion after healing | Small updates at node 30 within 100 ms | Within 6 s | Longest small-update delay |
+|---|---:|---:|---:|---:|
+| 0% | 41.484 s | 41/42 | 42/42 | 3.846 s |
+| 5% | 175.887 s | 39/42 | 42/42 | 1.690 s |
+
+Peak group memory was 76,537,856 and 78,843,904 bytes respectively, with zero swap. The six-second target held for the observed fresh updates. The sample size is too small to estimate a 99.9th percentile.
+
+The native Tailscale/Headscale 30-node trial delivered all 90 publications to all subscribers. At zero loss, 2610/2610 remote deliveries met 100 ms, maximum 32.078 ms. At 5% loss, 89/90 publications reached everyone within six seconds. One remote receipt took 10.039 s. C1 on this overlay remains open.

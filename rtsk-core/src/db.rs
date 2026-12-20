@@ -142,6 +142,14 @@ impl Db {
             if r.expires <= now {
                 return Err("expired");
             }
+            // A missing request below the watermark was already retired. This
+            // remains true after GC drops the corresponding applied entry.
+            if old.is_none()
+                && r.seq <= self.mark(a)
+                && target(&r.path).is_some_and(|(to, _)| to == self.own)
+            {
+                return Err("stale");
+            }
             if r.path == "_node" {
                 let data: Status = serde_json::from_slice(r.value()).map_err(|_| "format")?;
                 if data.addr.is_empty() || data.addr.iter().any(|x| x.ip().is_unspecified()) {
@@ -221,6 +229,12 @@ impl Db {
             }
             self.remove(&t)
         }
+        // Unresolved sequence gaps still need the per-path replay guard.
+        let prefix = format!("_to/{}/", hex(&self.own));
+        self.applied.retain(|(a, path), seq| {
+            *seq > self.marks.get(a).copied().unwrap_or(0)
+                || self.records.contains_key(&(*a, format!("{prefix}{path}")))
+        });
         shadows
     }
 }

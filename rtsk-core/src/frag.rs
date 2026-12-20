@@ -10,6 +10,9 @@ struct Assembly {
     last: u64,
 }
 impl Assemblies {
+    pub fn bytes(&self) -> usize {
+        self.0.values().map(|v| v.data.len() + v.seen.len()).sum()
+    }
     pub fn clear(&mut self, a: Id) {
         self.0.retain(|(p, _), _| *p != a)
     }
@@ -29,14 +32,7 @@ impl Assemblies {
         }
         if !self.0.contains_key(&key) {
             if self.0.keys().filter(|(a, _)| *a == sender).count() >= REASSEMBLY_PER_PEER
-                || self
-                    .0
-                    .values()
-                    .map(|v| v.data.len() + v.seen.len())
-                    .sum::<usize>()
-                    + n
-                    + n.div_ceil(8)
-                    > REASSEMBLY_MAX
+                || self.bytes() + n + n.div_ceil(8) > REASSEMBLY_MAX
             {
                 return Err("reassembly");
             }

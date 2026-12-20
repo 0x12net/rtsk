@@ -93,7 +93,8 @@ fn c1_c2_pilot() {
         s.logging = false;
         s.run(5000);
         let mut sent = vec![];
-        for round in 0..10 {
+        let rounds = if loss == 0.05 && burst == 1. { 40 } else { 10 };
+        for round in 0..rounds {
             for i in 0..30 {
                 let h = put(&mut s, i, &format!("v/{round}"), &[i as u8; 128]);
                 sent.push((s.now, h, i));
@@ -155,7 +156,7 @@ fn c3_partition() {
 
 #[test]
 #[ignore]
-fn c4_c6_restart() {
+fn c4_restart() {
     for mode in 0..3 {
         let mut s = Sim::new(3, 55, link(0.));
         s.run(1000);
@@ -176,7 +177,9 @@ fn c4_c6_restart() {
             mode == 2,
         );
         if mode < 2 {
-            assert!(s.obs.deliveries[&(0, first)] <= s.now + 10000)
+            // The simulator restores synchronously. C6 measures actual MQTT
+            // delivery from process launch on the namespace stand.
+            assert_eq!(s.obs.deliveries[&(0, first)], s.now)
         }
         let h = put(&mut s, 0, "latest", b"new");
         let deadline = s.now + 2 * SUM_PERIOD;
@@ -452,4 +455,63 @@ fn expired_tombstone_after_author_loses_snapshot() {
     assert!(s.node(2).db.get(s.id(0), "orphan").is_some());
     s.run(2 * SUM_PERIOD);
     assert!(s.node(2).db.get(s.id(0), "orphan").is_none());
+}
+
+/// One or more hours of continuous updates with overlapping link, CPU and restart faults.
+#[test]
+#[ignore]
+fn mixed_load_hour() {
+    let mut s = Sim::new(
+        6,
+        902,
+        Link {
+            duplicate: 0.02,
+            ..link(0.05)
+        },
+    );
+    s.logging = false;
+    s.run(1000);
+    let hours = std::env::var("RTSK_SIM_HOURS")
+        .map(|v| v.parse::<u16>().unwrap())
+        .unwrap_or(1);
+    assert!((1..=72).contains(&hours));
+    let rounds = hours * 360;
+    for round in 0..rounds {
+        match round % 60 {
+            5 => s.partition(3, false),
+            6 => s.set_cpu(4, Some(3.)),
+            8 => {
+                let snap = s.node(1).snapshot();
+                s.restart(1, &snap, false);
+            }
+            10 => s.partition(3, true),
+            12 => s.set_cpu(4, None),
+            _ => {}
+        }
+        let path = format!("sensor/{}", round % 8);
+        for i in 0..6 {
+            put(&mut s, i, &path, &round.to_be_bytes());
+        }
+        if round % 15 == 0 {
+            put(&mut s, 3, "image", &vec![round as u8; 65536]);
+        }
+        s.run(10000);
+    }
+    converge(&mut s);
+    for i in 0..6 {
+        let db = &s.node(i).db;
+        for j in 0..6 {
+            for k in 0..8u16 {
+                let path = format!("sensor/{k}");
+                assert_eq!(
+                    db.get(s.id(j), &path).unwrap().value(),
+                    (rounds - 8 + k).to_be_bytes()
+                );
+            }
+        }
+        assert_eq!(
+            db.get(s.id(3), "image").unwrap().value(),
+            vec![(rounds - 15) as u8; 65536]
+        );
+    }
 }

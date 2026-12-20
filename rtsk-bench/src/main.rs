@@ -13,22 +13,38 @@ fn destination(author: &str, i: usize, pilot: bool) -> (String, u64) {
 }
 fn main() -> std::io::Result<()> {
     let args: Vec<_> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "denied" {
+        return Client::open("deny")?.publish_expect(
+            &format!("{}/bench/denied", args[2]),
+            b"blocked",
+            0x87,
+        );
+    }
     if !matches!(
         (args.len(), args.get(1).map(String::as_str)),
         (2, Some("sub")) | (6, Some("pub" | "pilot"))
     ) {
         return Err(std::io::Error::other(
-            "usage: rtsk-bench sub | pub|pilot nID count interval_ms size",
+            "usage: rtsk-bench sub | denied nID | pub|pilot nID count interval_ms size",
         ));
     }
     if args[1] == "sub" {
         let mut client = Client::open("watch")?;
         client.subscribe()?;
         loop {
-            let msg = client.next_value()?;
-            if let Some(tag) = payload::parse(&msg) {
-                println!("{} n{}/bench/{} {}", stamp(), tag.node, tag.seq, tag.t);
-            }
+            let (topic, msg) = client.next_value()?;
+            let received = stamp();
+            let tag = payload::parse(&msg)
+                .ok_or_else(|| std::io::Error::other("invalid benchmark payload"))?;
+            println!(
+                "{} n{}/bench/{} {} {} {}",
+                received,
+                tag.node,
+                tag.seq,
+                tag.t,
+                topic,
+                msg.len()
+            );
         }
     }
     let mut client = Client::open("load")?;

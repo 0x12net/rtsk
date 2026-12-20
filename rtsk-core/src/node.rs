@@ -99,13 +99,31 @@ impl Node {
         bound: u64,
         now: u64,
     ) -> Check<Self> {
+        Self::start_stream(
+            cfg,
+            manifest,
+            (!snapshot.is_empty()).then_some(snapshot),
+            bound,
+            now,
+        )
+    }
+    pub fn start_stream(
+        cfg: Config,
+        manifest: &[u8],
+        snapshot: Option<impl std::io::Read>,
+        bound: u64,
+        now: u64,
+    ) -> Check<Self> {
         if !(576..=65000).contains(&cfg.mtu) || cfg.addrs.is_empty() {
             return Err("config");
         }
         let own = id(cfg.key.verifying_key().as_bytes());
         let disk = Db::new(own, manifest, &cfg.roots);
-        let restored = Db::restore(own, snapshot, &cfg.roots);
-        let damaged = !snapshot.is_empty() && restored.is_err();
+        let has_snapshot = snapshot.is_some();
+        let restored = snapshot
+            .ok_or("absent")
+            .and_then(|src| Db::decode_snapshot(own, src, &cfg.roots));
+        let damaged = has_snapshot && restored.is_err();
         let mut db = match (restored, disk) {
             (Ok(mut d), Ok(f)) => {
                 // Both files have already been authenticated against the startup roots.
@@ -198,6 +216,9 @@ impl Node {
     }
     pub fn snapshot(&self) -> Vec<u8> {
         self.db.snapshot()
+    }
+    pub fn assembly_bytes(&self) -> usize {
+        self.assemblies.bytes()
     }
     pub fn queue_len(&self) -> usize {
         self.peers.values().map(Peer::pending).sum()
@@ -404,6 +425,10 @@ impl Node {
         if !valid_path(path, false) || source(props)?.is_some() {
             return Err("format");
         }
+        // A remote writer appends a source TLV (header, author and sequence).
+        if target != self.db.own && props.len() > PROPS_MAX - 27 {
+            return Err("props");
+        }
         let path = if target == self.db.own {
             path.into()
         } else {
@@ -415,6 +440,11 @@ impl Node {
         } else {
             ttl.map_or(APP_TTL, u64::from).min(TTL_MAX)
         };
+        // Never pass an already expired local write to the receive path.
+        // That path advances the watermark even for expired signed records.
+        if ttl == 0 {
+            return Err("expired");
+        }
         let result = self.write(Write {
             path: &path,
             value,
@@ -506,7 +536,7 @@ impl Node {
         }
         Ok(())
     }
-    fn digest(&self) -> Id {
+    pub fn digest(&self) -> Id {
         let mut h = blake3::Hasher::new();
         for (a, w) in &self.db.marks {
             h.update(a);
@@ -890,6 +920,15 @@ impl Node {
                 Msg::Sum(h) => {
                     if h != self.digest() {
                         self.full(from)
+                    } else if !self.recovered && self.db.mark(self.db.own) > self.w0 {
+                        // A restart announcement can bridge a sequence gap on
+                        // the peer. Equal marks then hide records absent from
+                        // our old snapshot. Use that peer for the startup WANT.
+                        self.offers
+                            .entry(a)
+                            .or_default()
+                            .insert(self.db.own, self.db.mark(self.db.own));
+                        self.request()
                     }
                 }
                 Msg::Full(page, total, pairs) => {
@@ -944,9 +983,24 @@ impl Node {
             if self.db.applied.get(&t).is_some_and(|s| *s >= r.seq) {
                 continue;
             }
+            // Keep one quota of live requests and one of out-of-order decisions.
+            // Never evict replay protection to make room while a gap persists.
+            if !self.db.applied.contains_key(&t)
+                && self
+                    .db
+                    .applied
+                    .range((r.author, String::new())..)
+                    .take_while(|((a, _), _)| *a == r.author)
+                    .nth(2 * QUOTA_TOPICS - 1)
+                    .is_some()
+            {
+                self.pending.insert(topic);
+                continue;
+            }
             let allowed = self.db.members[&self.db.own].allows(&self.db.members[&r.author], path);
             if !allowed {
                 self.db.applied.insert(t, r.seq);
+                self.count("to.denied.acl");
                 self.count("to.denied");
                 self.log(
                     "denied",
@@ -958,6 +1012,7 @@ impl Node {
             props.extend([6, 0, 24]);
             props.extend(r.author);
             props.extend(r.seq.to_be_bytes());
+            let waiting_for_seq = self.db.next >= self.db.bound;
             match self.write(Write {
                 path,
                 value: r.value(),
@@ -971,8 +1026,17 @@ impl Node {
                 ),
                 Err(e) => {
                     self.drop_event(e);
-                    if self.reserving {
+                    if waiting_for_seq && self.reserving {
                         self.pending.insert(topic);
+                    } else {
+                        // A terminal failure must stay terminal after a restart.
+                        self.db.applied.insert(t, r.seq);
+                        self.count(&format!("to.denied.{e}"));
+                        self.count("to.denied");
+                        self.log(
+                            "denied",
+                            json!({"author":hex(&r.author),"seq":r.seq,"path":path,"reason":e}),
+                        );
                     }
                 }
             }

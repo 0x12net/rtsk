@@ -93,6 +93,17 @@ pub fn matches(ip: IpAddr, cidr: &str) -> bool {
     }
 }
 impl Config {
+    pub fn dual_stack(&self, addr: SocketAddr) -> bool {
+        addr.is_ipv6()
+            && addr.ip().is_unspecified()
+            && !self
+                .listen
+                .iter()
+                .any(|a| a.is_ipv4() && a.port() == addr.port())
+    }
+    fn accepts_family(&self, addr: SocketAddr, ip: IpAddr) -> bool {
+        addr.is_ipv4() == ip.is_ipv4() || self.dual_stack(addr)
+    }
     pub fn addrs(&self) -> Result<Vec<SocketAddr>, String> {
         if !self.advertise.is_empty() {
             return Ok(self.advertise.clone());
@@ -105,7 +116,7 @@ impl Config {
             }
             for i in if_addrs::get_if_addrs().map_err(|e| e.to_string())? {
                 let ip = i.ip();
-                if (a.is_ipv4() && ip.is_ipv6()) || ip.is_unspecified() {
+                if !self.accepts_family(*a, ip) || ip.is_unspecified() {
                     continue;
                 }
                 if self.prefer.is_empty() {
@@ -172,6 +183,16 @@ pub fn load(p: &Path) -> Result<Config, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wildcard_matches_socket_families() {
+        let mut c: Config = serde_json::from_str(r#"{"root_keys":[]}"#).unwrap();
+        let wildcard = c.listen[0];
+        let v4 = "10.0.0.1".parse().unwrap();
+        assert!(c.accepts_family(wildcard, v4));
+        c.listen.push("127.0.0.1:7400".parse().unwrap());
+        assert!(!c.accepts_family(wildcard, v4));
+        assert!(c.accepts_family(wildcard, "::1".parse().unwrap()));
+    }
     #[test]
     fn strict() {
         let good = format!("root_keys: ['{}']\n", "ab".repeat(32));

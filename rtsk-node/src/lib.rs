@@ -4,7 +4,11 @@
 
 /// The version line printed by `rtsk version` and `rtsk --version`.
 pub fn version_line() -> String {
-    format!("rtsk {}", env!("CARGO_PKG_VERSION"))
+    let base = format!("rtsk {}", env!("CARGO_PKG_VERSION"));
+    match option_env!("RTSK_REVISION") {
+        Some(rev) => format!("{base} ({rev})"),
+        None => base,
+    }
 }
 
 #[cfg(test)]
@@ -13,9 +17,6 @@ mod tests {
 
     #[test]
     fn version_line_names_the_binary_and_version() {
-        assert_eq!(
-            version_line(),
-            format!("rtsk {}", env!("CARGO_PKG_VERSION"))
-        );
+        assert!(version_line().starts_with(concat!("rtsk ", env!("CARGO_PKG_VERSION"))));
     }
 }

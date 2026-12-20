@@ -28,16 +28,17 @@ pub fn limited(path: &Path, max: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 pub fn create(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    OpenOptions::new()
+    let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)
-        .and_then(|mut f| {
-            f.write_all(bytes)?;
-            f.sync_all()
-        })
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+        let _ = fs::remove_file(path);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    Ok(())
 }
 pub fn save(path: &Path, key: &SigningKey) -> Result<(), String> {
     create(path, format!("{}\n", hex(&key.to_bytes())).as_bytes())

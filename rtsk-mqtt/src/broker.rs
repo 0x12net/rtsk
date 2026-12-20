@@ -249,15 +249,19 @@ impl Broker {
     }
     pub fn prune(&mut self, keep: impl Fn(Id, &str) -> bool) {
         self.db.retain(|(id, p), _| keep(*id, p));
-        if !self.names.values().any(|id| *id == self.own) {
+        let active = self.names.values().any(|id| *id == self.own);
+        if !active {
             self.local.clear();
             for s in self.sessions.values_mut() {
                 s.will = None
             }
         }
         for s in self.sessions.values_mut() {
-            s.pending
-                .retain(|p| self.names.values().any(|id| *id == p.topic.0));
+            s.pending.retain(|p| {
+                active
+                    && (self.names.values().any(|id| *id == p.topic.0)
+                        || p.topic.1 == "_manifest" && self.db.contains_key(&p.topic))
+            });
             s.dirty.retain(|k, d| {
                 if d.local {
                     self.local.contains_key(k)

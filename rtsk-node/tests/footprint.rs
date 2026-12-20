@@ -113,7 +113,7 @@ fn full_snapshot() {
     fs::write(&seed, format!("{}\n", hex(&keys[0].to_bytes()))).unwrap();
     fs::set_permissions(seed, fs::Permissions::from_mode(0o600)).unwrap();
     let dst = sockets.remove(0).local_addr().unwrap();
-    let cfg = serde_json::json!({"listen":[dst],"root_keys":m.root_keys,"plain_network":true,"mqtt":{"listen":[]}});
+    let cfg = serde_json::json!({"listen":[dst],"root_keys":m.root_keys,"plain_network":true,"snapshot_period":"4s","mqtt":{"listen":[]}});
     fs::write(path.join("rtsk.yaml"), cfg.to_string()).unwrap();
     let start = Instant::now();
     let mut child = Process(
@@ -179,6 +179,14 @@ fn full_snapshot() {
     }
     let after = status();
     assert_eq!(after["records"], 151);
+    assert_eq!(after["snapshot"]["failures"], 0);
+    assert!(after["snapshot"]["last_success_ms"].is_number());
+    assert!(after["resources"]["rss_kib"].as_u64().unwrap() > 0);
+    assert_eq!(after["marks"].as_object().unwrap().len(), 31);
+    println!(
+        "snapshot {} resources {}",
+        after["snapshot"], after["resources"]
+    );
     println!(
         "cold start to status {cold:?}, 29 remote updates over {:?}, CPU {usage:.2}% of one core",
         t.elapsed()

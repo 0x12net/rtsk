@@ -14,11 +14,11 @@ use serde_json::{Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Write},
     net::{IpAddr, SocketAddr},
     os::{
         fd::AsRawFd,
-        unix::fs::{FileTypeExt, PermissionsExt},
+        unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
     },
     path::Path,
     sync::Arc,
@@ -43,6 +43,14 @@ fn now() -> u64 {
 }
 impl Log {
     fn write(&self, level: &str, mut row: Value) {
+        // Opt-in stand tracing avoids per-datagram debug output during bulk transfers.
+        static TRACE_STORES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if row["event"] == "store"
+            && *TRACE_STORES.get_or_init(|| std::env::var_os("RTSK_TRACE_STORES").is_some())
+        {
+            eprintln!("{row}");
+            return;
+        }
         let levels = ["error", "warn", "info", "debug"];
         if levels.iter().position(|x| *x == level) > levels.iter().position(|x| *x == self.level) {
             return;
@@ -89,6 +97,20 @@ mod tests {
         }
     }
     #[test]
+    fn disk_full_preserves_last_snapshot() {
+        let d = tempfile::tempdir().unwrap();
+        atomic(d.path(), "snapshot", b"good").unwrap();
+        assert!(
+            atomic_write(d.path(), "snapshot", |f| {
+                f.write_all(b"partial")?;
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(d.path().join("snapshot")).unwrap(), b"good");
+        assert!(!d.path().join(".snapshot.tmp").exists());
+    }
+    #[test]
     fn durable() {
         let d = tempfile::tempdir().unwrap();
         atomic(d.path(), "seq", b"100\n").unwrap();
@@ -99,12 +121,30 @@ mod tests {
     }
 }
 fn atomic(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
+    atomic_write(dir, name, |f| f.write_all(data))
+}
+fn atomic_write(
+    dir: &Path,
+    name: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<()> {
     let tmp = dir.join(format!(".{name}.tmp"));
     if tmp.try_exists().map_err(err)? {
         fs::remove_file(&tmp).map_err(err)?
     }
-    keys::create(&tmp, data)?;
-    fs::rename(tmp, dir.join(name)).map_err(err)?;
+    let mut f = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(err)?;
+    if let Err(e) = write(&mut f)
+        .and_then(|_| f.sync_all())
+        .and_then(|_| fs::rename(&tmp, dir.join(name)))
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{name}: {e}"));
+    }
     File::open(dir).and_then(|d| d.sync_all()).map_err(err)
 }
 fn optional(dir: &Path, name: &str, limit: usize) -> Result<Vec<u8>> {
@@ -239,12 +279,7 @@ fn bind(c: &Config, tx: mpsc::Sender<Datagram>) -> Result<Vec<Port>> {
     for &addr in &c.listen {
         let s = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))
             .map_err(err)?;
-        let dual = addr.is_ipv6()
-            && addr.ip().is_unspecified()
-            && !c
-                .listen
-                .iter()
-                .any(|a| a.is_ipv4() && a.port() == addr.port());
+        let dual = c.dual_stack(addr);
         if addr.is_ipv6() {
             s.set_only_v6(!dual).map_err(err)?;
             option(&s, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 1)?
@@ -283,19 +318,88 @@ fn bind(c: &Config, tx: mpsc::Sender<Datagram>) -> Result<Vec<Port>> {
     }
     Ok(out)
 }
-async fn send(ports: &[Port], mut target: SocketAddr, data: &[u8]) -> io::Result<()> {
-    let port = ports
-        .iter()
-        .find(|p| p.addr.is_ipv4() == target.is_ipv4())
-        .or_else(|| ports.iter().find(|p| p.dual))
-        .ok_or(io::ErrorKind::AddrNotAvailable)?;
-    if port.dual
-        && let IpAddr::V4(v) = target.ip()
-    {
-        target.set_ip(v.to_ipv6_mapped().into())
-    }
-    port.socket.send_to(data, target).await.map(|_| ())
+// A UDP connect asks the kernel for its preferred source without transmitting.
+// Only ambiguous multi-listener configurations need a route lookup.
+fn route_source(target: SocketAddr) -> io::Result<IpAddr> {
+    let probe = Socket::new(
+        Domain::for_address(target),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    probe.connect(&target.into())?;
+    Ok(probe
+        .local_addr()?
+        .as_socket()
+        .ok_or(io::ErrorKind::AddrNotAvailable)?
+        .ip())
 }
+async fn send(ports: &[Port], target: SocketAddr, data: &[u8]) -> io::Result<()> {
+    let candidates = ports
+        .iter()
+        .filter(|p| p.addr.is_ipv4() == target.is_ipv4() || p.dual);
+    let source = if candidates.clone().nth(1).is_some() {
+        route_source(target).ok()
+    } else {
+        None
+    };
+    let mut last = io::ErrorKind::AddrNotAvailable.into();
+    for priority in 0..3 {
+        for p in candidates.clone() {
+            let rank = if source.is_none() || Some(p.addr.ip()) == source {
+                0
+            } else if p.addr.ip().is_unspecified() {
+                1
+            } else {
+                2
+            };
+            if rank != priority {
+                continue;
+            }
+            let mut dst = target;
+            if p.dual
+                && let IpAddr::V4(v) = target.ip()
+            {
+                dst.set_ip(v.to_ipv6_mapped().into())
+            }
+            match p.socket.send_to(data, dst).await {
+                Ok(_) => return Ok(()),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::AddrNotAvailable
+                            | io::ErrorKind::NetworkUnreachable
+                            | io::ErrorKind::HostUnreachable
+                    ) =>
+                {
+                    last = e
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Err(last)
+}
+
+#[tokio::test]
+async fn udp_source_follows_route_instead_of_listener_order() {
+    let config: Config = serde_json::from_value(json!({
+        "root_keys":[], "listen":["127.0.0.2:0","127.0.0.1:0"]
+    }))
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(1);
+    let ports = bind(&config, tx).unwrap();
+    let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    send(&ports, remote.local_addr().unwrap(), b"ping")
+        .await
+        .unwrap();
+    let mut buf = [0; 4];
+    let (_, from) = timeout(Duration::from_secs(2), remote.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(from, ports[1].socket.local_addr().unwrap());
+}
+
 fn names(n: &Node, m: &mut mqtt::Server) {
     m.names(
         n.db.members
@@ -366,26 +470,64 @@ fn boot(c: &Config) -> Result<Node> {
         prefer: c.prefer.clone(),
     };
     let manifest = optional(&c.data, "manifest", SIGNED_MAX)?;
-    let snapshot = optional(&c.data, "snapshot", 250 * QUOTA_BYTES + 64 * 1024 * 1024)
-        .unwrap_or_else(|e| {
-            c.log.write("error", json!({"event":"snapshot","reason":e}));
-            vec![]
-        });
-    if snapshot.is_empty() && manifest.is_empty() {
-        return Err("no manifest, run rtsk join".into());
-    }
-    let n = Node::start(cfg, &manifest, &snapshot, bound(&c.data)?, now()).map_err(err)?;
+    let snapshot = match File::open(c.data.join("snapshot")) {
+        Ok(f) => Some(io::BufReader::new(f)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("snapshot: {e}")),
+    };
+    let n = Node::start_stream(cfg, &manifest, snapshot, bound(&c.data)?, now()).map_err(err)?;
     persist(&n, c)?;
     Ok(n)
 }
-type Writer = tokio::task::JoinHandle<Result<()>>;
+type Writer = tokio::task::JoinHandle<Result<(u64, u64)>>;
 fn save(c: &Config, n: &Node) -> Writer {
-    let bytes = n.snapshot();
+    let start = Instant::now();
+    let view = n.db.snapshot_view();
     let dir = c.data.clone();
-    tokio::task::spawn_blocking(move || atomic(&dir, "snapshot", &bytes))
+    tokio::task::spawn_blocking(move || {
+        atomic_write(&dir, "snapshot", |file| {
+            let mut out = io::BufWriter::new(file);
+            view.encode(&mut out)?;
+            out.flush()
+        })?;
+        Ok((now(), start.elapsed().as_millis() as u64))
+    })
 }
-async fn saved(writer: Writer) -> Result<()> {
+async fn saved(writer: Writer) -> Result<(u64, u64)> {
     writer.await.map_err(err)?
+}
+fn local_status(n: &Node, busy: bool, last: Option<(u64, u64)>, failures: u64) -> Value {
+    use rtsk_core::id::hex;
+    let mut v = n.status(now());
+    v["id"] = hex(&n.db.own).into();
+    v["summary"] = hex(&n.digest()).into();
+    v["marks"] = Value::Object(
+        n.db.marks
+            .iter()
+            .map(|(id, w)| (hex(id), Value::from(*w)))
+            .collect(),
+    );
+    v["resources"] = json!({"udp_queued":INPUT_QUEUE.saturating_sub(n.input_free),
+        "outgoing":n.queue_len(),"assembly_bytes":n.assembly_bytes(),"applied":n.db.applied.len()});
+    if let Ok(proc) = fs::read_to_string("/proc/self/status") {
+        for (label, name) in [
+            ("VmRSS:", "rss_kib"),
+            ("VmHWM:", "peak_rss_kib"),
+            ("VmSwap:", "swap_kib"),
+        ] {
+            if let Some(kib) = proc
+                .lines()
+                .find_map(|l| l.strip_prefix(label))
+                .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+            {
+                v["resources"][name] = kib.into();
+            }
+        }
+    }
+    v["snapshot"] = json!({"writing":busy,"last_success_ms":last.map(|v|v.0),
+        "duration_ms":last.map(|v|v.1),"failures":failures});
+    v["revision"] = json!(option_env!("RTSK_REVISION"));
+    v
 }
 async fn main_loop(c: Config) -> Result<()> {
     fs::create_dir_all(&c.data).map_err(err)?;
@@ -420,6 +562,8 @@ async fn main_loop(c: Config) -> Result<()> {
     let mut prune_due = Instant::now() + Duration::from_millis(GC_PERIOD);
     let mut due = Instant::now() + c.snapshot_period;
     let mut writer: Option<Writer> = None;
+    let mut last_snapshot = None;
+    let mut failures = 0;
     enum Event {
         Tick,
         Udp(Datagram),
@@ -454,10 +598,14 @@ async fn main_loop(c: Config) -> Result<()> {
                         n.db.get(id, p).is_some() || p == "_manifest" && id == n.db.signed.author
                     })
                 }
-                if writer.as_ref().is_some_and(Writer::is_finished)
-                    && let Err(e) = saved(writer.take().unwrap()).await
-                {
-                    c.log.write("error", json!({"event":"snapshot","reason":e}))
+                if let Some(w) = writer.take_if(|w| w.is_finished()) {
+                    match saved(w).await {
+                        Ok(metrics) => last_snapshot = Some(metrics),
+                        Err(e) => {
+                            failures += 1;
+                            c.log.write("error", json!({"event":"snapshot","reason":e}));
+                        }
+                    }
                 }
                 if t >= due && writer.is_none() {
                     writer = Some(save(&c, &n));
@@ -467,7 +615,10 @@ async fn main_loop(c: Config) -> Result<()> {
             Event::Udp((src, data)) => n.udp(now(), src, &data),
             Event::Control((req, reply)) => {
                 let answer = match req {
-                    Request::Status => format!("ok {}", n.status(now())),
+                    Request::Status => format!(
+                        "ok {}",
+                        local_status(&n, writer.is_some(), last_snapshot, failures)
+                    ),
                     Request::Manifest(b) => match n.load(now(), &b) {
                         Ok(()) => "ok".into(),
                         Err(e) => format!("err {e}"),
@@ -492,6 +643,9 @@ async fn main_loop(c: Config) -> Result<()> {
                     Err("member") => 0x87,
                     Err("format") => 0x90,
                     Err("quota") => 0x97,
+                    Err("props") => 0x95,
+                    // An immediately expired value never enters the replicated state.
+                    Err("expired") => 0,
                     Err(_) => 0x80,
                 };
                 c.log.write(
@@ -514,7 +668,7 @@ async fn main_loop(c: Config) -> Result<()> {
         {
             c.log.write("error", json!({"event":"snapshot","reason":e}))
         }
-        saved(save(&c, &n)).await
+        saved(save(&c, &n)).await.map(|_| ())
     })
     .await
     .map_err(|_| "snapshot shutdown timeout")?

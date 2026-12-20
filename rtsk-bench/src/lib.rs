@@ -63,13 +63,19 @@ impl Client {
         Ok(s)
     }
     pub fn publish(&mut self, topic: &str, value: &[u8]) -> io::Result<()> {
+        self.publish_expect(topic, value, 0)
+    }
+    pub fn publish_expect(&mut self, topic: &str, value: &[u8], code: u8) -> io::Result<()> {
         let mut data = Vec::new();
         string(&mut data, topic);
         data.extend([0, 1, 0]);
         data.extend(value);
         self.send(0x33, &data)?;
         let (h, response) = self.read()?;
-        if h != 64 || response.get(2).is_some_and(|code| *code >= 128) {
+        if h != 64
+            || !response.starts_with(&[0, 1])
+            || response.get(2).copied().unwrap_or(0) != code
+        {
             return Err(io::Error::other(format!("PUBACK {response:?}")));
         }
         Ok(())
@@ -85,7 +91,7 @@ impl Client {
         }
         Ok(())
     }
-    pub fn next_value(&mut self) -> io::Result<Vec<u8>> {
+    pub fn next_value(&mut self) -> io::Result<(String, Vec<u8>)> {
         let (h, msg) = self.read()?;
         if h >> 4 != 3 || msg.len() < 3 {
             return Err(io::ErrorKind::InvalidData.into());
@@ -93,10 +99,13 @@ impl Client {
         let n = u16::from_be_bytes([msg[0], msg[1]]) as usize;
         let mut rest = msg.get(n + 2..).ok_or(io::ErrorKind::InvalidData)?;
         let props = read_var(&mut rest)?;
-        Ok(rest
-            .get(props..)
-            .ok_or(io::ErrorKind::InvalidData)?
-            .to_vec())
+        let topic = std::str::from_utf8(&msg[2..2 + n]).map_err(|_| io::ErrorKind::InvalidData)?;
+        Ok((
+            topic.to_string(),
+            rest.get(props..)
+                .ok_or(io::ErrorKind::InvalidData)?
+                .to_vec(),
+        ))
     }
 }
 #[test]

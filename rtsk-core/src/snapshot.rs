@@ -1,42 +1,128 @@
 //! Portable state without transport state or private keys.
-use crate::{consts::*, db::Db, id::*, record::*};
+use crate::{
+    consts::*,
+    db::{Db, Topic},
+    id::*,
+    record::*,
+};
+use std::{
+    collections::BTreeMap,
+    io::{self, Read, Write as Sink},
+    sync::Arc,
+};
+
 const HEADER: &[u8] = b"RTSKSNAP\x01";
-impl Db {
-    pub fn snapshot(&self) -> Vec<u8> {
-        let mut b = HEADER.to_vec();
-        b.extend((self.marks.len() as u32).to_be_bytes());
+
+/// Immutable view for a background writer. Only metadata is copied.
+pub struct Snapshot {
+    marks: BTreeMap<Id, u64>,
+    records: Vec<(Arc<[u8]>, Option<u64>)>,
+    applied: BTreeMap<Topic, u64>,
+}
+impl Snapshot {
+    pub fn encode(&self, mut sink: impl Sink) -> io::Result<()> {
+        let mut hash = blake3::Hasher::new();
+        let mut put = |bytes: &[u8]| {
+            hash.update(bytes);
+            sink.write_all(bytes)
+        };
+        put(HEADER)?;
+        put(&(self.marks.len() as u32).to_be_bytes())?;
         for (a, w) in &self.marks {
-            b.extend(a);
-            b.extend(w.to_be_bytes())
+            put(a)?;
+            put(&w.to_be_bytes())?;
         }
-        b.extend((1 + self.records.len() as u32).to_be_bytes());
-        let mut list: Vec<_> = self.records.values().collect();
-        list.sort_by_key(|r| (r.author, r.seq));
-        for r in std::iter::once(&self.signed).chain(list) {
-            b.extend((r.raw.len() as u32).to_be_bytes());
-            b.extend(&*r.raw);
-            if r.author == self.own {
-                b.extend(self.shadow.get(&r.path).copied().unwrap_or(0).to_be_bytes())
+        put(&(self.records.len() as u32).to_be_bytes())?;
+        for (raw, shadow) in &self.records {
+            put(&(raw.len() as u32).to_be_bytes())?;
+            put(raw)?;
+            if let Some(s) = shadow {
+                put(&s.to_be_bytes())?;
             }
         }
-        b.extend((self.applied.len() as u32).to_be_bytes());
+        put(&(self.applied.len() as u32).to_be_bytes())?;
         for ((a, p), s) in &self.applied {
-            b.extend(a);
-            b.extend((p.len() as u16).to_be_bytes());
-            b.extend(p.as_bytes());
-            b.extend(s.to_be_bytes())
+            put(a)?;
+            put(&(p.len() as u16).to_be_bytes())?;
+            put(p.as_bytes())?;
+            put(&s.to_be_bytes())?;
         }
-        b.extend(blake3::hash(&b).as_bytes());
-        b
+        sink.write_all(hash.finalize().as_bytes())
     }
-    pub fn restore(own: Id, b: &[u8], roots: &[String]) -> Check<Self> {
-        let (body, sum) = b
-            .split_at_checked(b.len().saturating_sub(32))
-            .ok_or("format")?;
-        if blake3::hash(body).as_bytes() != sum {
+}
+struct Input<R> {
+    src: R,
+    hash: blake3::Hasher,
+}
+impl<R: Read> Input<R> {
+    fn read(&mut self, b: &mut [u8]) -> Check<()> {
+        self.src.read_exact(b).map_err(|_| "truncated snapshot")?;
+        self.hash.update(b);
+        Ok(())
+    }
+    fn array<const N: usize>(&mut self) -> Check<[u8; N]> {
+        let mut b = [0; N];
+        self.read(&mut b)?;
+        Ok(b)
+    }
+    fn int(&mut self) -> Check<u32> {
+        Ok(u32::from_be_bytes(self.array()?))
+    }
+    fn long(&mut self) -> Check<u64> {
+        Ok(u64::from_be_bytes(self.array()?))
+    }
+    fn record(&mut self, buf: &mut Vec<u8>) -> Check<()> {
+        let n = self.int()? as usize;
+        if n > MAX_RECORD {
+            return Err("format");
+        }
+        buf.resize(n, 0);
+        self.read(buf)
+    }
+    fn finish(mut self) -> Check<()> {
+        let mut sum = [0; 32];
+        self.src.read_exact(&mut sum).map_err(|_| "checksum")?;
+        if self.hash.finalize().as_bytes() != &sum || !matches!(self.src.read(&mut [0]), Ok(0)) {
             return Err("checksum");
         }
-        let mut r = Reader(body.strip_prefix(HEADER).ok_or("format")?);
+        Ok(())
+    }
+}
+impl Db {
+    pub fn snapshot_view(&self) -> Snapshot {
+        let mut records = Vec::with_capacity(self.records.len() + 1);
+        records.push((self.signed.raw.clone(), None));
+        for (a, index) in &self.index {
+            for path in index.values() {
+                let r = &self.records[&(*a, path.clone())];
+                let shadow = (*a == self.own).then(|| self.shadow.get(path).copied().unwrap_or(0));
+                records.push((r.raw.clone(), shadow));
+            }
+        }
+        Snapshot {
+            marks: self.marks.clone(),
+            records,
+            applied: self.applied.clone(),
+        }
+    }
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut bytes = vec![];
+        self.snapshot_view()
+            .encode(&mut bytes)
+            .expect("Vec accepts all bytes");
+        bytes
+    }
+    pub fn restore(own: Id, b: &[u8], roots: &[String]) -> Check<Self> {
+        Self::decode_snapshot(own, b, roots)
+    }
+    pub fn decode_snapshot(own: Id, src: impl Read, roots: &[String]) -> Check<Self> {
+        let mut r = Input {
+            src,
+            hash: blake3::Hasher::new(),
+        };
+        if r.array::<9>()? != HEADER {
+            return Err("format");
+        }
         let n = r.int()?;
         if n > 258 {
             return Err("format");
@@ -49,8 +135,9 @@ impl Db {
         if count == 0 || count as usize > 1 + 250 * (QUOTA_TOPICS + RESERVE_TOPICS) {
             return Err("format");
         }
-        let n = r.int()?;
-        let mut d = Self::new(own, r.take(n as usize)?, roots)?;
+        let mut buf = vec![];
+        r.record(&mut buf)?;
+        let mut d = Self::new(own, &buf, roots)?;
         for (a, w) in marks {
             if d.members.contains_key(&a) && d.active()
                 || d.manifest
@@ -62,8 +149,8 @@ impl Db {
             }
         }
         for _ in 1..count {
-            let n = r.int()?;
-            let record = Record::parse(r.take(n as usize)?)?;
+            r.record(&mut buf)?;
+            let record = Record::parse(&buf)?;
             if record.author == own {
                 let shadow = r.long()?;
                 if shadow > 0 {
@@ -76,7 +163,13 @@ impl Db {
         }
         for _ in 0..r.int()? {
             let a = r.array()?;
-            let p = r.string()?;
+            let len = u16::from_be_bytes(r.array()?) as usize;
+            if len > 255 {
+                return Err("format");
+            }
+            buf.resize(len, 0);
+            r.read(&mut buf)?;
+            let p = std::str::from_utf8(&buf).map_err(|_| "format")?;
             let s = r.long()?;
             if !valid_path(p, false) {
                 return Err("format");
@@ -86,9 +179,7 @@ impl Db {
                 *x = (*x).max(s)
             }
         }
-        if !r.0.is_empty() {
-            return Err("format");
-        }
+        r.finish()?;
         Ok(d)
     }
     pub fn initialize_seq(&mut self, bound: u64, now: u64) {
@@ -125,6 +216,26 @@ mod tests {
         assert_eq!(copy.reserve(), Ok(1027));
         b[4] ^= 1;
         assert!(Db::restore(d.own, &b, &d.manifest.root_keys).is_err());
+    }
+    #[test]
+    fn frozen_view_and_stream_boundaries() {
+        let (mut d, k) = fixture();
+        d.accept(rec(&k, 1, "a", 10), 1).unwrap();
+        let view = d.snapshot_view();
+        let original = d.snapshot();
+        d.accept(rec(&k, 2, "a", 11), 1).unwrap();
+        let mut bytes = vec![];
+        view.encode(&mut bytes).unwrap();
+        assert_eq!(bytes, original);
+        let roots = &d.manifest.root_keys;
+        let stream = std::io::BufReader::with_capacity(3, bytes.as_slice());
+        let copy = Db::decode_snapshot(d.own, stream, roots).unwrap();
+        assert_eq!(copy.snapshot(), original);
+        for n in [0, 9, bytes.len() / 2, bytes.len() - 1] {
+            assert!(Db::restore(d.own, &bytes[..n], roots).is_err());
+        }
+        bytes.push(0);
+        assert!(Db::restore(d.own, &bytes, roots).is_err());
     }
     proptest::proptest! {#[test]fn fuzz(t in proptest::collection::vec(proptest::prelude::any::<u8>(),0..2048)){let mut b=HEADER.to_vec();b.extend(t);b.extend(blake3::hash(&b).as_bytes());let _=Db::restore([0;16],&b,&[]);}}
 }

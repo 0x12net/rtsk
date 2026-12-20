@@ -200,3 +200,20 @@ fn large_payload_is_shared_and_backpressure_coalesces_unsent_updates() {
     let out = b.outbound(&mut c, 2).unwrap();
     assert_eq!(out.payload.as_ref().as_ref()[0], 3);
 }
+
+#[test]
+fn exclusion_discards_pending_delivery_even_after_rejoin() {
+    let mut b = broker();
+    let setup = connect();
+    let (mut c, _) = b.open(&setup, Rights::default(), 1, 0);
+    b.control(&c, Packet::Subscribe(1, None, vec![("#".into(), 1)]))
+        .unwrap();
+    b.stored(([2; 16], "temp".into()), record(7));
+    assert!(b.next(&mut c, 1).is_some());
+    b.close(&c, 2);
+    b.names.remove("a");
+    b.prune(|_, _| false);
+    b.names.insert("a".into(), [1; 16]);
+    let (mut c, _) = b.open(&setup, Rights::default(), 2, 3);
+    assert!(b.next(&mut c, 4).is_none());
+}

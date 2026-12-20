@@ -99,6 +99,44 @@ def wait_for(condition):
         time.sleep(.05)
 
 
+def interoperability(port, node_id):
+    """Optional MQTT 5 round trip with paho-mqtt 2 and Mosquitto clients."""
+    import paho.mqtt.client as mqtt
+    import queue
+
+    topic = node_id + '/compat/value'
+    args = ['-h', '127.0.0.1', '-p', str(port), '-V', '5', '-q', '1',
+            '-u', 'u', '-P', 'secret', '-t', topic]
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id='paho', protocol=mqtt.MQTTv5)
+    client.username_pw_set('u', 'secret')
+    messages = queue.Queue()
+    client.on_message = lambda _, __, msg: messages.put(msg)
+    client.connect('127.0.0.1', port)
+    client.loop_start()
+    try:
+        props = mqtt.Properties(mqtt.PacketTypes.PUBLISH)
+        props.ContentType = 'application/cbor'
+        props.CorrelationData = b'\x00\xff'
+        props.MessageExpiryInterval = 60
+        value = b'\xf9\x4d\xe0'
+        info = client.publish(topic, value, qos=2, retain=True, properties=props)
+        info.wait_for_publish(10)
+        assert info.is_published()
+        data = subprocess.check_output(['mosquitto_sub', *args, '-C', '1', '-N'], timeout=10)
+        assert data == value
+        client.subscribe(topic, qos=1)
+        replay = messages.get(timeout=10)
+        assert replay.payload == value and replay.retain and replay.qos == 1
+        assert replay.properties.ContentType == props.ContentType
+        assert replay.properties.CorrelationData == props.CorrelationData
+        assert 0 < replay.properties.MessageExpiryInterval <= 60
+        subprocess.run(['mosquitto_pub', *args, '-m', 'ready'], check=True, timeout=10)
+        assert messages.get(timeout=10).payload == b'ready'
+    finally:
+        client.disconnect()
+        client.loop_stop()
+
+
 def run(children):
     addresses = [f'127.0.0.1:{p}' for p in ports(socket.SOCK_DGRAM)]
     tcp = ports(socket.SOCK_STREAM)
@@ -128,6 +166,12 @@ def run(children):
         wait_for(lambda: all(status(n)['manifest'] == serial for n in 'abc'))
 
     a, b, c = map(connect, tcp)
+    if '--external' in sys.argv[2:]:
+        interoperability(tcp[0],status('a')['id'])
+    # An immediately expired update must not break subsequent writes.
+    kind, ack = request(a, 0x32, string(b'a/expired') + b'\0\x05\x05\x02\0\0\0\0x')
+    assert kind == 0x40 and ack[2] == 0
+
     kind, ack = request(c, 0x82, b'\0\x01\0' + string(b'+/state') + b'\0')
     assert kind == 0x90 and ack[-1] == 0, ack
     publish(a, b'a/state', b'local')

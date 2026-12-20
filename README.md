@@ -79,3 +79,17 @@ The supported Linux architectures are x86-64 and ARM64 (AArch64).
 rustup target add aarch64-unknown-linux-musl
 RUSTFLAGS="-C linker=rust-lld" cargo build --release --target aarch64-unknown-linux-musl -p rtsk-core -p rtsk-node --features blake3/pure
 ```
+
+### Local build identification
+
+Run `scripts/build.sh` on Linux x86-64 or `scripts/build.sh arm64` for the cross-build above. Both use Cargo.lock, print the compiler version and checksums and embed the Git revision in the node. A dirty worktree adds the suffix `-dirty`. Ordinary Cargo builds without RTSK_REVISION omit the revision. To compare builds, use the same clean commit, Rust toolchain, target, paths and linker.
+
+### Recovery and diagnostics
+
+A join writes the configuration last. If interrupted before that point, rerun the same command with the same invitation. The key and signed manifest must match exactly. Existing configurations are never overwritten. The destination filesystem must support hard links within a directory.
+
+`rtsk status` includes local diagnostics. The node ID, summary, per-author marks and resource fields are available over the control socket. The summary describes replication progress. Compare actual topic values as well when verifying a restore.
+
+- `resources` reports process RSS, high-water RSS and swap in KiB where Linux exposes them, queued UDP datagrams, outgoing replication work, fragment assembly bytes and the number of P4 decisions.
+- `snapshot` reports whether a write is active, successful completion time in Unix milliseconds, elapsed milliseconds and errors since startup. Times are null until the first successful save in the current process.
+- `diag` splits remote write refusals into `to.denied.acl`, `to.denied.quota` and other reason codes. These counters are local observations. A publish acknowledgement at the sender does not confirm remote execution.

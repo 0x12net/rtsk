@@ -83,3 +83,9 @@ to 20 ms, 128-byte values, six publications per node. Counts include retries.
 |27|65300|0|6240|2204|3840|0|0|77584|
 |28|64356|0|6300|2204|3840|50|0|76750|
 |29|65018|0|6390|1102|3840|0|0|76350|
+
+## Remote write refusals and replay
+
+A quota refusal on the target is final for that request, like an ACL denial. Only waiting for a durable sequence grant requires retrying the write automatically. Once a snapshot contains the decision, freeing quota and restarting from that snapshot cannot reapply the request. A crash before a snapshot or restoring an older backup can lose decisions. Use idempotent application operations.
+
+GC removes a decision only when the request has disappeared and the author's watermark covers its sequence. The node rejects an absent remote request at or below that watermark as stale. If sequence gaps hold two topic quotas of decisions for one sender, new paths wait for GC instead of displacing replay guards.

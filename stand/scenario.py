@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from measure import address, ctl
+from measure import address, ctl, tailscale_options
 from stand import sock_path
 
 HERE = Path(__file__).resolve().parent
@@ -63,7 +63,7 @@ def issue(i):
         out.write(f"""
 listen: ['{endpoints[i]}']
 plain_network: {str(not args.overlay).lower()}
-snapshot_period: {'5m' if args.test in ('weak','join') else '5s'}
+snapshot_period: {'5m' if args.test in ('weak','join','mixed') else '5s'}
 mqtt:
   users:
     - name: bench
@@ -84,8 +84,12 @@ def launch(i):
 def ready(i):
     for _ in range(150):
         if (conf(i).parent/"data/control.sock").is_socket():
-            time.sleep(.25)
-            return
+            # SIGKILL leaves the previous socket path behind.
+            try:
+                status_of(i)
+                return
+            except subprocess.CalledProcessError:
+                pass
         time.sleep(.1)
     raise RuntimeError(f"broker {i} did not start")
 
@@ -101,12 +105,28 @@ def stop(i, kill=False):
 
 
 def watch(i):
+    ids[i] = status_of(i)["id"]
     result = ctl("exec",i,"--bg","--",BENCH,"sub")
     logs[i] = Path(result.split(" log ",1)[1].strip())
 
 
 def publish(i, count, interval, size):
     ctl("exec",i,"--bg","--",BENCH,"pub",f"n{i}",count,interval,size)
+
+
+def status_of(i):
+    return json.loads(command("status","--config",conf(i)))
+
+
+def converged(nodes, deadline):
+    while time.monotonic() < deadline:
+        states = [status_of(i) for i in nodes]
+        if (all(s["summary"] == states[0]["summary"] and s["marks"] == states[0]["marks"]
+                for s in states) and time.monotonic() <= deadline):
+            print("Summary digests and author marks agree")
+            return
+        time.sleep(.2)
+    raise RuntimeError("record summaries or author marks did not converge")
 
 
 def load_manifest():
@@ -116,23 +136,38 @@ def load_manifest():
     waiting=set(jobs)
     while waiting and time.monotonic()-start<10:
         for i in list(waiting):
-            status=json.loads(command("status","--config",conf(i)))
+            status=status_of(i)
             if status["manifest"]==serial:
                 waiting.remove(i)
         if waiting:
             time.sleep(.1)
-    if waiting:
+    if waiting or time.monotonic()-start > 10:
         raise RuntimeError(f"manifest {serial} missing at {waiting}")
     print(f"manifest {serial} applied after {time.monotonic()-start:.3f}s")
+    return start
 
 
-def latencies(path):
+def latencies(path,timestamps=None):
     values={}
-    for line in path.read_text().splitlines():
+    for line in path.read_text().split("\n")[:-1]:
         parts=line.split()
-        if len(parts)==3 and parts[0].isdigit():
-            recv,key,sent=parts
-            values[key]=(int(recv)-int(sent))/1000
+        if not parts or not parts[0].isdigit():
+            continue
+        recv,key,sent,topic,size=parts
+        sender,_,seq=key.split("/")
+        author=int(sender[1:])
+        index=int(seq)
+        bulk=args.test in ("weak","join") and author<=args.nodes
+        if args.test=="mixed":
+            bulk=author<=args.nodes//2
+        pilot=args.test=="weak" and index>=4
+        expected_size=99 if pilot else 1048400 if bulk else 512
+        expected_topic=f"{ids[author]}/bench/{4 if pilot else index}"
+        if topic!=expected_topic or int(size)!=expected_size or int(recv)<int(sent):
+            raise RuntimeError(f"invalid delivery for {key}: {line}")
+        values.setdefault(key,(int(recv)-int(sent))/1000)
+        if timestamps is not None:
+            timestamps.setdefault(key,(int(sent),int(recv)))
     return values
 
 
@@ -141,7 +176,7 @@ def readiness(nodes):
     waiting=set(nodes)
     while waiting and time.monotonic()<deadline:
         for i in list(waiting):
-            status=json.loads(command("status","--config",conf(i)))
+            status=status_of(i)
             if (status["records"]>=len(nodes) and not status["down"]
                     and status["diag"].get("mqtt.subscriptions",0)>=1):
                 waiting.remove(i)
@@ -153,12 +188,16 @@ def readiness(nodes):
 
 
 def check(count, nodes, timeout, threshold=None, fraction=1):
+    if timeout < 0:
+        raise RuntimeError("deadline already missed")
     expected={f"n{i}/bench/{j}" for i in nodes for j in range(count)}
     start=time.monotonic()
     while True:
         values=[latencies(path) for path in logs.values()]
         complete=expected.intersection(*values)
         if complete==expected:
+            if timeout and time.monotonic()-start>timeout:
+                raise RuntimeError("delivery deadline missed")
             break
         if timeout>0 and args.test=="weak":
             resource_usage(args.nodes)
@@ -189,6 +228,72 @@ def resource_usage(i):
     return int(rss),seconds,state["nodes"][i-1]["cpu_usec"]
 
 
+def mixed(n):
+    """Catch up one rate-limited replica while other members publish new values."""
+    bulk=range(1,n//2+1)
+    small=range(n//2+1,n)
+    ctl("split",n)
+    for i in bulk:
+        publish(i,2,10000,1048400)
+        time.sleep(.7)
+    target=logs.pop(n)
+    check(2,bulk,120)
+    logs[n]=target
+    if latencies(target):
+        raise RuntimeError("bulk arrived before the partition healed")
+    ctl("netem",n,"delay","1-20ms","loss",f"{args.loss}%","rate","10mbit")
+    start=time.monotonic()
+    ctl("heal")
+    while not latencies(target):
+        if time.monotonic()-start>90:
+            raise RuntimeError("bulk sync did not start")
+        time.sleep(.2)
+    print(f"First bulk delivery {time.monotonic()-start:.3f}s after healing")
+    for i in small:
+        publish(i,args.samples,10000,512)
+    deadline=start+max(180,10*args.samples+90)
+    bulk_keys={f"n{i}/bench/{j}" for i in bulk for j in range(2)}
+    small_keys={f"n{i}/bench/{j}" for i in small for j in range(args.samples)}
+    while time.monotonic()<deadline:
+        observed={i:latencies(path) for i,path in logs.items()}
+        if all((bulk_keys|small_keys)<=r.keys() for r in observed.values()):
+            break
+        time.sleep(.5)
+    receipts=observed[n]
+    print("Mixed sync",json.dumps(mixed_stats(receipts,bulk_keys,small_keys)))
+    print("Healthy peers",json.dumps(mixed_stats(
+        {key:max(r[key] for i,r in observed.items() if i!=n)
+         for key in small_keys if all(key in r for i,r in observed.items() if i!=n)},
+        set(),small_keys)))
+    if bulk_keys<=receipts.keys():
+        stamps={}
+        latencies(target,stamps)
+        first=min(stamps[k][1] for k in bulk_keys)
+        last=max(stamps[k][1] for k in bulk_keys)
+        print(f"Bulk receipt window {(last-first)/1e6:.3f}s")
+        # Include the send times of any updates still missing on the last node.
+        for i in small:
+            latencies(logs[i],stamps)
+        overlap={k for k in small_keys if k in stamps and first<=stamps[k][0]<=last}
+        print("Sent during bulk",json.dumps(mixed_stats(receipts,set(),overlap)))
+        if not overlap:
+            raise RuntimeError("bulk sync finished before small updates started")
+    print("Memory",json.loads(ctl("status","--json"))["nodes"][n-1]["memory"])
+    print("Retx",sum(status_of(i)["diag"].get("retx",0) for i in logs))
+    if not all((bulk_keys|small_keys)<=r.keys() for r in observed.values()):
+        raise RuntimeError("mixed workload incomplete")
+
+
+def mixed_stats(receipts,bulk,small):
+    from math import ceil
+    times=sorted(receipts[key] for key in small & receipts.keys())
+    return dict(bulk_received=len(bulk & receipts.keys()),bulk_expected=len(bulk),
+                small_received=len(times),small_expected=len(small),
+                within_100ms=sum(t<=100 for t in times),within_6s=sum(t<=6000 for t in times),
+                p50_ms=times[ceil(len(times)*.5)-1] if times else None,
+                p99_ms=times[ceil(len(times)*.99)-1] if times else None)
+
+
 def scenario():
     test=args.test
     n=args.nodes+int(test=="join")
@@ -213,6 +318,8 @@ def scenario():
         watch(i)
     time.sleep(1)
     readiness(initial)
+    if test=="mixed":
+        return mixed(n)
     if test=="partition":
         ctl("split",f"1-{n//2}")
     elif test=="lte":
@@ -235,7 +342,10 @@ def scenario():
                 sender=int(key.split('/')[0][1:])
                 if (sender<=n//2)!=(i<=n//2):
                     raise RuntimeError(f"partition leaked {key} to {i}")
+        deadline=time.monotonic()+60
         ctl("heal")
+        check(count,initial,deadline-time.monotonic())
+        return converged(initial,deadline)
     if test=="rotate":
         key=command("id","--key",run/"rtsk-admin/root-1.key")
         import re
@@ -247,11 +357,11 @@ def scenario():
     if test=="delivery":
         return check(count,initial,interval*(count-1)/1000+75,
                      6000 if args.loss else 100, .999 if args.loss else .99)
-    check(count,initial,240 if test in ("join","weak","lte") else 60)
+    check(count,initial,max(240 if test in ("join","weak","lte") else 60,interval*(count-1)/1000+60))
     if test=="join":
         print(f"base preparation {time.monotonic()-prep:.3f}s")
         for i in initial:
-            status=json.loads(command("status","--config",conf(i)))
+            status=status_of(i)
             if status["bytes"]<count*len(initial)*size:
                 raise RuntimeError(f"base incomplete on {i}")
         admin("add-node","--name",f"n{n}","--generate-key","--addr",endpoints[n])
@@ -261,25 +371,36 @@ def scenario():
         start(n)
         watch(n)
         check(count,initial,240-(time.monotonic()-began))
+        if status_of(n)["bytes"]<count*len(initial)*size:
+            raise RuntimeError("new replica is incomplete")
         elapsed=time.monotonic()-began
         print(f"join {elapsed:.3f}s")
         if elapsed>240:
             raise RuntimeError("join exceeded four minutes")
         publish(n,1,0,512)
         check(1,all_nodes,60)
+        converged(all_nodes,time.monotonic()+60)
     if test=="revoke":
         admin("remove-node",f"n{n}")
-        load_manifest()
-        time.sleep(10)
+        began=load_manifest()
+        ctl("exec",n,"--",BENCH,"denied",f"n{n}")
+        if time.monotonic()-began>10:
+            raise RuntimeError("revoked publisher was not rejected within 10 s")
         publish(1,count+1,0,512)
         removed=logs.pop(n)
         check(count+1,[1],60)
+        time.sleep(max(0,began+10-time.monotonic()))
+        if status_of(n)["diag"].get("mqtt.connections",0)<1:
+            raise RuntimeError("revocation observer disconnected")
         if f"n1/bench/{count}" in latencies(removed):
             raise RuntimeError("revoked member still received publication")
     if test in ("coldstart","restart","subs","addrchange"):
         targets=all_nodes if test=="coldstart" else [n]
         if test!="subs":
             time.sleep(6)
+            if test=="restart":
+                # Require snapshot replay without repair traffic from peers.
+                ctl("split",n)
             for i in targets:
                 stop(i,test=="restart")
             if test=="addrchange":
@@ -287,12 +408,18 @@ def scenario():
                     raise RuntimeError("address change requires plain mode")
                 ctl("exec",n,"--","ip","addr","add","10.77.1.1/16","dev","eth0")
                 conf(n).write_text(conf(n).read_text().replace(endpoints[n],"10.77.1.1:7400"))
+        began=time.monotonic()
+        if test!="subs":
             for i in targets:
-                start(i)
+                launch(i)
+            for i in targets:
+                ready(i)
         for i in targets:
             watch(i)
-        check(count,initial,10)
+        check(count,initial,10-(time.monotonic()-began))
+        print(f"replay from launch {time.monotonic()-began:.3f}s")
         if test=="restart":
+            ctl("heal")
             snapshot=conf(n).parent/"data/snapshot"
             old=run/"old.snapshot"
             shutil.copyfile(snapshot,old)
@@ -300,9 +427,11 @@ def scenario():
             check(count+1,[n],60)
             stop(n,True)
             shutil.copyfile(old,snapshot)
+            deadline=time.monotonic()+60
             start(n)
             watch(n)
-            check(count+1,[n],60)
+            check(count+1,[n],deadline-time.monotonic())
+            converged(initial,deadline)
         if test=="addrchange":
             publish(n,count+1,0,512)
             check(count+1,[n],60)
@@ -318,6 +447,10 @@ def scenario():
         rss, cpu_end, end=resource_usage(n)
         elapsed=time.monotonic()-began
         cpu=(cpu_end-cpu_start)*100/elapsed
+        memory=json.loads(ctl("status","--json"))["nodes"][n-1]["memory"]
+        print("weak group memory (bytes)",memory)
+        if memory.get("swap.peak",memory.get("swap.current",0)):
+            print("Swap observed. This trial cannot demonstrate a RAM-only fit.")
         print("weak group CPU %", (end-first)/elapsed/10000)
         print("broker CPU %",cpu,"RSS KiB",rss)
         check(7,initial,10)
@@ -330,29 +463,41 @@ def scenario():
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
-    p.add_argument("test",choices="delivery subs partition restart coldstart join revoke rotate addrchange lte weak".split())
+    p.add_argument("test",choices="delivery subs partition restart coldstart join revoke rotate addrchange lte weak mixed".split())
     p.add_argument("--nodes",type=int,default=30,choices=range(3,31))
     p.add_argument("--samples",type=int,default=3)
     p.add_argument("--loss",type=int,default=0)
-    p.add_argument("--overlay",action="store_true")
+    overlay=p.add_mutually_exclusive_group()
+    overlay.add_argument("--overlay",action="store_true")
+    overlay.add_argument("--tailscale",action="store_true",help="Headscale and Tailscale with native UDP via tailscale0")
     args=p.parse_args()
+    if args.tailscale:
+        if args.test!="delivery":
+            p.error("Tailscale supports the delivery scenario")
+        args.overlay=True
+    if not 1<=args.samples<=255:
+        p.error("--samples must be 1..255 to stay within topic quota")
     os.umask(0o077)
     (HERE/"runs").mkdir(exist_ok=True)
     run=Path(tempfile.mkdtemp(dir=HERE/"runs"))
     print("run",run,flush=True)
     os.environ["STAND_RUN"]=str(run)
-    if args.test=="weak":
+    if args.test=="mixed":
+        os.environ["MEMORY_MAX"]=str(384*1024*1024)
+    if args.test in ("weak","mixed"):
         os.environ["WEAK_NODE"]=str(args.nodes)
-    jobs,logs,endpoints={},{},{}
+    jobs,logs,endpoints,ids={},{},{},{}
     phc=subprocess.check_output([BIN,"passwd"],input="stand-password\n",text=True).strip()
-    opts=["--ipv6","--netem",f"delay 1-20ms loss {args.loss}%"]
-    if args.overlay:
+    opts=["--ipv6","--netem",f"delay 1-20ms loss {0 if args.test=='mixed' else args.loss}%"]
+    if args.tailscale:
+        opts.extend(tailscale_options())
+    elif args.overlay:
         opts.extend(["--setup","{here}/overlay.sh setup {run} {n}","--node-cmd","{here}/overlay.sh start"])
     else:
         opts.append("--no-start")
-    ctl("up",args.nodes+int(args.test=="join"),*opts)
+    ctl("up",args.nodes+int(args.test=="join")+int(args.tailscale),*opts)
     try:
-        if args.test=="weak":
+        if args.test in ("weak","mixed"):
             ctl("cpu",args.nodes,20)
         scenario()
     finally:

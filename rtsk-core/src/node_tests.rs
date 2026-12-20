@@ -320,3 +320,141 @@ proptest::proptest! {
         }
     }
 }
+
+#[test]
+fn immediate_expiry_keeps_local_sequence_usable() {
+    let (mut a, _) = pair();
+    let before = (a.db.next, a.db.mark(a.db.own));
+    assert_eq!(
+        a.publish(11000, a.db.own, "x", b"now", &[], false, Some(0)),
+        Err("expired")
+    );
+    assert_eq!((a.db.next, a.db.mark(a.db.own)), before);
+    a.publish(11000, a.db.own, "x", b"next", &[], false, None)
+        .unwrap();
+    a.publish(11000, a.db.own, "x", b"", &[], true, Some(0))
+        .unwrap();
+    assert_eq!(a.db.get(a.db.own, "x").unwrap().flags, 3);
+}
+
+fn p4_pair() -> (Node, Node) {
+    let (mut a, mut b) = pair();
+    let mut m = a.db.manifest.clone();
+    m.serial += 1;
+    m.nodes[1].accept_to.push(Rule {
+        from: vec!["*".into()],
+        paths: vec!["+".into()],
+    });
+    let signed = m.sign(&key(2)).unwrap();
+    a.load(11000, &signed).unwrap();
+    b.load(11000, &signed).unwrap();
+    pump(&mut a, &mut b, 16000);
+    (a, b)
+}
+
+#[test]
+fn remote_properties_include_source_overhead() {
+    let (mut a, mut b) = p4_pair();
+    for len in [998usize, 997] {
+        let mut props = vec![4];
+        props.extend(((len - 3) as u16).to_be_bytes());
+        props.resize(len, 1);
+        a.publish(17000, a.db.own, "x", b"x", &props, false, None)
+            .unwrap();
+        let result = a.publish(17000, b.db.own, "y", b"y", &props, false, None);
+        assert_eq!(result, if len == 997 { Ok(()) } else { Err("props") });
+    }
+    pump(&mut a, &mut b, 17000);
+    assert_eq!(b.db.get(b.db.own, "y").unwrap().props().len(), PROPS_MAX);
+}
+
+#[test]
+fn p4_quota_denial_survives_free_space_and_restart() {
+    let (mut a, mut b) = p4_pair();
+    for i in 0..QUOTA_TOPICS {
+        b.publish(17000, b.db.own, &i.to_string(), b"x", &[], true, Some(2))
+            .unwrap();
+    }
+    a.publish(17000, b.db.own, "act", b"on", &[], false, None)
+        .unwrap();
+    let req =
+        a.db.get(a.db.own, &format!("_to/{}/act", hex(&b.db.own)))
+            .unwrap();
+    b.ingest(a.db.own, 1, 0, &req.raw).unwrap();
+    assert_eq!(b.diag["to.denied"], 1);
+    b.db.gc(20);
+    let snap = b.snapshot();
+    let bound = b.db.bound;
+    let mut restarted = Node::start(b.cfg, &b.db.signed.raw, &snap, bound, 21000).unwrap();
+    restarted.reserved(21000, bound + SEQ_BLOCK);
+    restarted.tick(21000 + START_WAIT);
+    assert!(restarted.db.get(restarted.db.own, "act").is_none());
+}
+
+#[test]
+fn gc_retires_p4_decisions_only_after_watermark_covers_replays() {
+    let (mut a, mut b) = p4_pair();
+    a.publish(17000, a.db.own, "gap", b"x", &[], false, None)
+        .unwrap();
+    a.publish(17000, b.db.own, "act", b"on", &[], false, None)
+        .unwrap();
+    let req =
+        a.db.get(a.db.own, &format!("_to/{}/act", hex(&b.db.own)))
+            .unwrap();
+    b.ingest(a.db.own, 1, 0, &req.raw).unwrap();
+    b.db.remove(&(a.db.own, req.path.clone()));
+    b.db.gc(18);
+    assert_eq!(b.db.applied.len(), 1);
+    b.db.advance(a.db.own, req.seq);
+    b.db.gc(19);
+    assert!(b.db.applied.is_empty());
+    let before = b.db.next;
+    assert_eq!(b.ingest(a.db.own, 1, 0, &req.raw), Err("stale"));
+    assert_eq!(b.db.next, before);
+}
+
+#[test]
+fn p4_backpressure_defers_new_paths_without_evicting_decisions() {
+    let (mut a, mut b) = p4_pair();
+    for i in 0..2 * QUOTA_TOPICS {
+        b.db.applied.insert((a.db.own, i.to_string()), 1);
+    }
+    a.publish(17000, b.db.own, "act", b"on", &[], false, None)
+        .unwrap();
+    let req =
+        a.db.get(a.db.own, &format!("_to/{}/act", hex(&b.db.own)))
+            .unwrap();
+    b.ingest(a.db.own, 1, 0, &req.raw).unwrap();
+    assert_eq!(b.db.applied.len(), 2 * QUOTA_TOPICS);
+    assert!(b.db.get(b.db.own, "act").is_none());
+    b.db.gc(18);
+    b.tick(18000);
+    assert_eq!(b.db.get(b.db.own, "act").unwrap().value(), b"on");
+}
+
+#[test]
+fn matching_digest_still_repairs_a_gap_before_the_restart_announcement() {
+    let (mut a, mut b) = pair();
+    pump(&mut a, &mut b, 10_000);
+    let own = a.db.own;
+    let snapshot = a.snapshot();
+    // A prior incarnation was isolated when it announced itself. Its next
+    // publication reached B, but B could not advance past the missing link.
+    a.announce();
+    a.publish(11_000, own, "survives", b"sent", &[], true, None)
+        .unwrap();
+    b.db.accept(a.db.get(own, "survives").unwrap().clone(), 11)
+        .unwrap();
+    let mut cfg = a.cfg;
+    cfg.epoch += 1;
+    let mut a = Node::start(cfg, &a.db.signed.raw, &snapshot, 12_000, 12_000).unwrap();
+    a.reserved(12_000, 13_024);
+    pump(&mut a, &mut b, 12_000);
+    assert_eq!(a.digest(), b.digest());
+    b.summaries();
+    pump(&mut a, &mut b, 13_000);
+    assert_eq!(
+        a.db.get(own, "survives").map(|r| r.value()),
+        Some(b"sent".as_slice())
+    );
+}

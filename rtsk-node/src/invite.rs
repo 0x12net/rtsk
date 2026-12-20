@@ -208,15 +208,19 @@ fn install(bytes: &[u8], config: &Path, key: Option<PathBuf>) -> Result<(), Stri
         "bootstrap": p.bootstrap
     });
     let yaml = yaml_serde::to_string(&settings).map_err(|e| e.to_string())?;
-    if config.try_exists().map_err(|e| e.to_string())?
-        || data
-            .join("manifest")
-            .try_exists()
-            .map_err(|e| e.to_string())?
-    {
-        return Err("existing config or manifest".into());
-    }
     fs::create_dir_all(&data).map_err(|e| e.to_string())?;
+    let lock = fs::File::open(&data).map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|e| format!("data directory lock: {e}"))?;
+    if config.try_exists().map_err(|e| e.to_string())? {
+        return Err("existing config".into());
+    }
+    let manifest = data.join("manifest");
+    if manifest.try_exists().map_err(|e| e.to_string())?
+        && keys::limited(&manifest, SIGNED_MAX)? != raw
+    {
+        return Err("existing manifest differs from invitation".into());
+    }
     let mut paths = std::collections::BTreeSet::new();
     for file in [config, &path, &data.join("manifest")] {
         let file = std::path::absolute(file).map_err(|e| e.to_string())?;
@@ -231,17 +235,92 @@ fn install(bytes: &[u8], config: &Path, key: Option<PathBuf>) -> Result<(), Stri
         }
     }
     if p.key.is_some() {
-        keys::save(&path, &secret)?
+        let seed = format!("{}\n", hex(&secret.to_bytes()));
+        publish(&path, seed.as_bytes(), true)?;
     }
-    keys::create(&data.join("manifest"), &raw)?;
-    keys::create(config, yaml.as_bytes())?;
+    publish(&manifest, &raw, true)?;
+    publish(config, yaml.as_bytes(), false)?;
     println!("network {}\nname {}", m.network, node.name);
     Ok(())
+}
+
+// The config is the commit point. An interrupted join may leave only a
+// complete key or manifest, which a matching retry can safely reuse.
+fn publish(path: &Path, bytes: &[u8], resume: bool) -> Result<(), String> {
+    let dir = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let parent = dir.parent().ok_or("missing parent")?;
+    if resume && path.try_exists().map_err(|e| e.to_string())? {
+        if !path
+            .symlink_metadata()
+            .map_err(|e| e.to_string())?
+            .is_file()
+            || keys::limited(path, bytes.len())? != bytes
+        {
+            return Err(format!("{}: different existing file", path.display()));
+        }
+    } else {
+        let temp = parent.join(format!(".join-{}", hex(&keys::random::<16>()?)));
+        keys::create(&temp, bytes)?;
+        let result = fs::hard_link(&temp, path);
+        fs::remove_file(&temp).map_err(|e| e.to_string())?;
+        result.map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    fs::File::open(parent)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_only_reuses_identical_join_files() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("key");
+        publish(&p, b"original", true).unwrap();
+        publish(&p, b"original", true).unwrap();
+        assert!(publish(&p, b"other", true).is_err());
+        assert!(publish(&p, b"original", false).is_err());
+        assert_eq!(fs::read(&p).unwrap(), b"original");
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+    #[test]
+    fn resume_join_after_key_or_manifest() {
+        let root = SigningKey::from_bytes(&[11; 32]);
+        let node = SigningKey::from_bytes(&[12; 32]);
+        let m: Manifest = serde_json::from_value(serde_json::json!({
+            "v":1, "network":"demo", "serial":1,
+            "root_keys":[hex(root.verifying_key().as_bytes())],
+            "nodes":[{"key":hex(node.verifying_key().as_bytes()),"name":"sensor"}]
+        }))
+        .unwrap();
+        let raw = m.sign(&root).unwrap();
+        let plain = serde_json::to_vec(&Plain {
+            v: 1,
+            name: "sensor".into(),
+            root_keys: m.root_keys,
+            bootstrap: vec!["127.0.0.1:7400".parse().unwrap()],
+            manifest: STANDARD.encode(&raw),
+            key: Some(hex(&node.to_bytes())),
+        })
+        .unwrap();
+        for after_manifest in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("rtsk.yaml");
+            let data = dir.path().join("data");
+            let key = dir.path().join("node.key");
+            keys::save(&key, &node).unwrap();
+            if after_manifest {
+                fs::create_dir(&data).unwrap();
+                keys::create(&data.join("manifest"), &raw).unwrap();
+            }
+            install(&plain, &config, None).unwrap();
+            assert_eq!(keys::read(&key).unwrap(), node);
+            assert_eq!(fs::read(data.join("manifest")).unwrap(), raw);
+            assert!(crate::config::load(&config).is_ok());
+            assert!(install(&plain, &config, None).is_err());
+        }
+    }
     #[test]
     fn roundtrip() {
         let b = encrypt(b"abc", "1234567812345678", 12).unwrap();

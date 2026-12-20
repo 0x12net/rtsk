@@ -31,12 +31,15 @@ pub fn encode(s: Stamp, len: usize) -> Vec<u8> {
 
 pub fn parse(b: &[u8]) -> Option<Stamp> {
     let rest = b.strip_prefix(MAGIC.as_bytes())?;
-    let mut it = rest.split(|&c| c == b' ');
+    let mut it = rest.splitn(4, |&c| c == b' ');
     let mut num = || -> Option<u64> { std::str::from_utf8(it.next()?).ok()?.parse().ok() };
     let t = num()?;
     let node = u32::try_from(num()?).ok()?;
     let seq = num()?;
-    Some(Stamp { t, node, seq })
+    it.next()?
+        .iter()
+        .all(|&b| b == b'.')
+        .then_some(Stamp { t, node, seq })
 }
 
 #[cfg(test)]
@@ -55,6 +58,8 @@ mod tests {
             assert!(v.len() >= len.max(20));
             assert_eq!(parse(&v), Some(s));
         }
+        assert_eq!(parse(b"rtskb 1 2 3 ..x"), None);
+        assert_eq!(parse(b"rtskb 1 2 3"), None);
         assert_eq!(parse(b"hello"), None);
         assert_eq!(parse(b"rtskb 1 2"), None);
     }

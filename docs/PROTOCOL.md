@@ -81,3 +81,7 @@ The seq file is an ASCII decimal exclusive upper bound with a newline. After man
 Invitation salt is 16 bytes and nonce is 24 bytes. Encode these fields and ciphertext including the authentication tag in standard padded base64. The final three associated-data fields are one byte each. Refuse a passphrase shorter than 8 characters or, below log2n 15, shorter than 16.
 
 When several WANT replies share a peer queue, rotate streams after complete records. Preserve the sequence order within each stream and the ACK barrier before its DONE.
+
+A matching SUM can also establish that the peer's mark for this node exceeds its startup watermark. This matters after restoring an old snapshot. A new status record can advance both marks while the peer still holds an intervening publication. Run the same startup WANT in this case.
+
+The node takes a consistent snapshot view by copying metadata and sharing immutable record buffers. A worker serializes that view in author and sequence order, hashes it and syncs the temporary file before atomic replacement. Startup decodes one record at a time. The restored database is used only after the final checksum and end of input are verified.

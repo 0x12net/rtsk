@@ -1,6 +1,6 @@
 # Application interface
 
-Use MQTT 5.0 over TCP or binary WebSocket at /mqtt (subprotocol mqtt). Level 4 receives CONNACK 0x01 and disconnect. Keep both ports private. Credentials travel in clear text. Authenticate every connection with username and password. Empty user lists deny everyone. Use unique nonempty names and Argon2id PHC hashes. Limit concurrent checks to four outside the core and check an equivalent hash for unknown users. Allow 10 s through CONNECT including handshake, 60 s for stalled writes and 1.5 keepalive intervals of inactivity.
+Use MQTT 5.0 over TCP or binary WebSocket at /mqtt (subprotocol mqtt). Level 4 receives CONNACK 0x01 and disconnect. Keep both ports private. Credentials travel in clear text. Authenticate every connection with username and password. Empty user lists deny everyone. Use unique nonempty names and Argon2id PHC hashes. Limit concurrent checks to four outside the core and check an equivalent hash for unknown users. After a failed login, refuse logins from that client address with 0x86 for 1 s, doubling up to 30 s, before checking the password. A successful login or 300 s without failures resets the pause. Close a refused connection at once. Local clients share the loopback address, so one client with a wrong password also delays the others. Allow 10 s through CONNECT including handshake, 60 s for stalled writes and 1.5 keepalive intervals of inactivity.
 
 Sessions are in memory per user and client ID. A new connection for the same pair replaces the old one. Honor Clean Start, Session Expiry, Receive Maximum, Maximum Packet Size, Topic Alias, Subscription Identifier, No Local, Retain As Published and Retain Handling. Will delivery is local. Shared subscriptions and enhanced authentication are unavailable.
 
@@ -29,7 +29,7 @@ A remote publication has 997 bytes of encoded properties available. The target n
 
 ## Session details
 
-A Will is restricted to the local namespace. Schedule it for the earlier of Will Delay and Session Expiry. A resumed session cancels the pending Will. Wills use a separate local cache of 256 topics. Signed retained values take precedence during replay. Record type 5 encodes two UTF-8 strings, each preceded by its two-byte length. The property name `rtsk-source` is reserved for the broker.
+A Will is restricted to the local namespace. Schedule it for the earlier of Will Delay and Session Expiry. A resumed session cancels the pending Will. Wills use a separate local cache of 256 topics. Signed retained values take precedence during replay. Record type 5 encodes two UTF-8 strings, each preceded by its two-byte length. The property name `rtsk-source` is reserved for the broker. A publication that carries it gets 0x90, and such a Will is discarded.
 
 When Payload Format Indicator is 1, the broker validates UTF-8 for incoming publications and Wills. Invalid text gets 0x99. Binary payloads remain opaque. For common publication errors PUBACK and PUBREC include a short Reason String if Request Problem Information allows it and the response fits the client's packet limit.
 

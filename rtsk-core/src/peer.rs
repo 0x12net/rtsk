@@ -171,7 +171,9 @@ impl Peer {
             f.rto = (f.rto * 2).min(RTO_MAX);
             out.push((f.msg.clone(), true))
         }
-        while self.flight.len() < self.cwnd.min(self.credit) {
+        // A zero credit still allows one packet in flight. It probes the
+        // closed window, so the next ACK can open it again (D-06).
+        while self.flight.len() < self.cwnd.min(self.credit.max(1)) {
             let Some(job) = self.queue.front_mut() else {
                 break;
             };
@@ -269,6 +271,21 @@ mod tests {
         let done = p.poll(400, 1200);
         assert_eq!(done.len(), 4);
         assert!(done.iter().all(|(m, _)| matches!(m, Msg::Done(..))));
+    }
+    #[test]
+    fn zero_credit_probes_with_one_packet() {
+        let (_, k) = crate::db::tests::fixture();
+        let mut p = Peer::default();
+        p.enqueue(crate::db::tests::rec(&k, 1, "a", 10), 0);
+        assert_eq!(p.poll(0, 1200).len(), 1);
+        p.acknowledged(10, &[(1, 1)], 0);
+        for i in 2..=3 {
+            p.enqueue(crate::db::tests::rec(&k, i, &i.to_string(), 10), 0);
+        }
+        assert_eq!(p.poll(20, 1200).len(), 1);
+        assert!(p.poll(30, 1200).is_empty());
+        p.acknowledged(40, &[(2, 1)], 8);
+        assert_eq!(p.poll(50, 1200).len(), 1);
     }
     #[test]
     fn window() {

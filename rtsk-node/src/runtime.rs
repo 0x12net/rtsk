@@ -274,7 +274,22 @@ struct Port {
     socket: Arc<UdpSocket>,
 }
 type Datagram = (SocketAddr, Vec<u8>);
-fn bind(c: &Config, tx: mpsc::Sender<Datagram>) -> Result<Vec<Port>> {
+/// Bytes of received datagrams waiting for the core. Datagrams up to
+/// MTU_MAX are accepted, so the queue is bounded by INPUT_QUEUE datagrams of
+/// the own MTU in bytes as well (D-14).
+#[derive(Default)]
+struct Inbox {
+    bytes: std::sync::atomic::AtomicUsize,
+    dropped: std::sync::atomic::AtomicU64,
+}
+impl Inbox {
+    fn budget(c: &Config) -> usize {
+        INPUT_QUEUE * c.mtu
+    }
+}
+fn bind(c: &Config, tx: mpsc::Sender<Datagram>, inbox: Arc<Inbox>) -> Result<Vec<Port>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let budget = Inbox::budget(c);
     let mut out = vec![];
     for &addr in &c.listen {
         let s = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))
@@ -301,12 +316,18 @@ fn bind(c: &Config, tx: mpsc::Sender<Datagram>) -> Result<Vec<Port>> {
             dual,
         });
         let tx = tx.clone();
-        let mut bytes = vec![0; c.mtu + 1];
+        let inbox = inbox.clone();
+        let mut bytes = vec![0; MTU_MAX + 1];
         tokio::spawn(async move {
             loop {
                 match socket.recv_from(&mut bytes).await {
                     Ok((n, mut src)) => {
                         src.set_ip(src.ip().to_canonical());
+                        if inbox.bytes.load(Relaxed) + n > budget {
+                            inbox.dropped.fetch_add(1, Relaxed);
+                            continue;
+                        }
+                        inbox.bytes.fetch_add(n, Relaxed);
                         if tx.send((src, bytes[..n].into())).await.is_err() {
                             break;
                         }
@@ -387,7 +408,7 @@ async fn udp_source_follows_route_instead_of_listener_order() {
     }))
     .unwrap();
     let (tx, _rx) = mpsc::channel(1);
-    let ports = bind(&config, tx).unwrap();
+    let ports = bind(&config, tx, Default::default()).unwrap();
     let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     send(&ports, remote.local_addr().unwrap(), b"ping")
         .await
@@ -548,7 +569,9 @@ async fn main_loop(c: Config) -> Result<()> {
             .write("warn", json!({"event":"mqtt","reason":"no users"}))
     }
     let (tx, mut udp) = mpsc::channel(INPUT_QUEUE);
-    let ports = bind(&c, tx)?;
+    let inbox = Arc::new(Inbox::default());
+    let budget = Inbox::budget(&c);
+    let ports = bind(&c, tx, inbox.clone())?;
     let mut control = listen_control(&c.data)?;
     let mut m = mqtt::start(c.mqtt.clone(), n.db.own).await?;
     names(&n, &mut m);
@@ -579,10 +602,17 @@ async fn main_loop(c: Config) -> Result<()> {
             Some(request) = control.recv() => Event::Control(request),
             Some(publication) = m.rx.recv() => Event::Publish(publication),
         };
-        n.input_free = INPUT_QUEUE.saturating_sub(udp.len());
+        let queued = inbox.bytes.load(std::sync::atomic::Ordering::Relaxed);
+        n.input_free = INPUT_QUEUE
+            .saturating_sub(udp.len())
+            .min(budget.saturating_sub(queued) / c.mtu);
         match event {
             Event::Tick => {
                 m.diag(&mut n.diag);
+                let dropped = inbox.dropped.load(std::sync::atomic::Ordering::Relaxed);
+                if dropped > 0 {
+                    n.diag.insert("drop.input".into(), dropped);
+                }
                 n.tick(now());
                 let t = Instant::now();
                 if t >= addr_due {
@@ -612,7 +642,12 @@ async fn main_loop(c: Config) -> Result<()> {
                     due = t + c.snapshot_period
                 }
             }
-            Event::Udp((src, data)) => n.udp(now(), src, &data),
+            Event::Udp((src, data)) => {
+                inbox
+                    .bytes
+                    .fetch_sub(data.len(), std::sync::atomic::Ordering::Relaxed);
+                n.udp(now(), src, &data)
+            }
             Event::Control((req, reply)) => {
                 let answer = match req {
                     Request::Status => format!(
@@ -699,7 +734,7 @@ mod sockets {
         let config: Config =
             serde_json::from_value(json!({"root_keys":[],"listen":["[::]:0"]})).unwrap();
         let (tx, mut rx) = mpsc::channel(1);
-        let ports = bind(&config, tx).unwrap();
+        let ports = bind(&config, tx, Default::default()).unwrap();
         let port = ports[0].socket.local_addr().unwrap().port();
         for host in ["127.0.0.1", "::1"] {
             let ip: IpAddr = host.parse().unwrap();

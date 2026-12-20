@@ -1,7 +1,7 @@
 # rtsk - agent rules
 
 rtsk (from Ratatoskr) is a state broker for a closed network of servers and
-IoT devices on top of an overlay (yggtail, Tailscale): every node keeps a
+IoT devices on top of an authenticated, encrypted overlay: every node keeps a
 full copy of a small key-value base (MQTT topics) of Ed25519-signed records,
 spread over UDP by direct push from the author and anti-entropy by
 per-author sequence numbers; members, names and rights come from a

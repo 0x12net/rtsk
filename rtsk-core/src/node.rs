@@ -39,13 +39,12 @@ struct Pages {
     authors: BTreeSet<Id>,
 }
 struct Want {
+    /// Highest sequence of a verified record of the author in this stream.
     ceiling: u64,
     peer: Id,
     author: Id,
     from: u64,
-    full: bool,
     last: u64,
-    seen: BTreeSet<String>,
     partial: BTreeSet<Id>,
 }
 pub struct Node {
@@ -60,6 +59,8 @@ pub struct Node {
     routes: BTreeMap<Id, Vec<SocketAddr>>,
     bad: BTreeMap<SocketAddr, u64>,
     replies: BTreeMap<SocketAddr, u64>,
+    /// The member whose datagram last passed the address checks per source.
+    seen: BTreeMap<SocketAddr, Id>,
     start: u64,
     now: u64,
     node_due: u64,
@@ -69,11 +70,23 @@ pub struct Node {
     wants: BTreeMap<u32, Want>,
     serial: u32,
     w0: u64,
-    recovered: bool,
+    /// Peers that answered the startup WANT for own records (D-12).
+    asked: BTreeSet<Id>,
+    /// MTUs advertised in members' statuses (D-14).
+    mtus: BTreeMap<Id, usize>,
+    /// Peers restarted since their last stored status: MTU unknown.
+    restarted: BTreeSet<Id>,
+    /// Peers sent the startup WANT; each gets it once per start.
+    tried: BTreeSet<Id>,
+    /// Own writes chain to the own mark only after the startup window (D-12).
+    settled: bool,
     announced: bool,
     pending: BTreeSet<(Id, String)>,
     pages: BTreeMap<Id, Pages>,
     offers: BTreeMap<Id, BTreeMap<Id, u64>>,
+    /// Per (peer, author), the mark of a refused DONE or of an offer whose
+    /// WANT went unanswered. That offer is not requested from that peer again.
+    refused: BTreeMap<(Id, Id), u64>,
     reserving: bool,
 }
 fn matches(ip: IpAddr, range: &str) -> bool {
@@ -114,7 +127,7 @@ impl Node {
         bound: u64,
         now: u64,
     ) -> Check<Self> {
-        if !(576..=65000).contains(&cfg.mtu) || cfg.addrs.is_empty() {
+        if !(MTU_MIN..=MTU_MAX).contains(&cfg.mtu) || cfg.addrs.is_empty() {
             return Err("config");
         }
         let own = id(cfg.key.verifying_key().as_bytes());
@@ -159,13 +172,19 @@ impl Node {
             hints: Default::default(),
             routes: Default::default(),
             replies: Default::default(),
+            seen: Default::default(),
             serial: 0,
-            recovered: false,
+            asked: Default::default(),
+            mtus: Default::default(),
+            restarted: Default::default(),
+            tried: Default::default(),
+            settled: false,
             announced: false,
             wants: Default::default(),
             pending: Default::default(),
             pages: Default::default(),
             offers: Default::default(),
+            refused: Default::default(),
             reserving: false,
         };
         if !n.db.active() {
@@ -241,17 +260,139 @@ impl Node {
             .iter()
             .filter(|(_, p)| p.down)
             .map(|(a, _)| hex(a))
+            .take(NODE_DOWN)
             .collect();
-        json!({"addr":self.cfg.addrs,"proto":PROTO,"version":env!("CARGO_PKG_VERSION"),"manifest":self.db.manifest.serial,"at":now/1000,"uptime":now.saturating_sub(self.start)/1000,"records":self.db.records.len(),"bytes":self.db.records.values().map(|r|r.raw.len()).sum::<usize>(),"members":self.db.members.len(),"down":down,"diag":self.diag})
+        // Publish the preferred addresses within the status limit (D-05).
+        let mut addr = self.cfg.addrs.clone();
+        addr.sort_by_key(|x| {
+            self.cfg
+                .prefer
+                .iter()
+                .position(|p| matches(x.ip(), p))
+                .unwrap_or(usize::MAX)
+        });
+        addr.truncate(NODE_ADDRS);
+        json!({"addr":addr,"proto":PROTO,"version":env!("CARGO_PKG_VERSION"),"manifest":self.db.manifest.serial,"at":now/1000,"uptime":now.saturating_sub(self.start)/1000,"records":self.db.records.len(),"bytes":self.db.records.values().map(|r|r.raw.len()).sum::<usize>(),"members":self.db.members.len(),"mtu":self.cfg.mtu,"down":down,"diag":self.diag})
     }
     fn status_of(&self, a: Id) -> Option<Status> {
-        serde_json::from_slice(self.db.get(a, "_node")?.value()).ok()
+        // A status restored from an old snapshot skipped the limits (D-05).
+        let v = self.db.get(a, "_node")?.value();
+        if v.len() > NODE_MAX {
+            return None;
+        }
+        serde_json::from_slice::<Status>(v)
+            .ok()
+            .filter(|s| s.addr.len() <= NODE_ADDRS)
     }
+    /// The own status value, within NODE_MAX: counters go first if needed.
+    fn status_value(&mut self) -> String {
+        let mut v = self.status(self.now);
+        if self.cfg.addrs.len() > NODE_ADDRS {
+            let kept = v["addr"].clone();
+            let left: Vec<_> = self
+                .cfg
+                .addrs
+                .iter()
+                .filter(|x| !kept.as_array().unwrap().contains(&json!(x)))
+                .copied()
+                .collect();
+            self.log(
+                "addr",
+                json!({"level":"warn","reason":"more than 8 addresses, set prefer or advertise","dropped":left}),
+            );
+        }
+        // The status must fit one REC at MTU_MIN so that any peer can take it
+        // as address proof (D-13, D-14): the record adds 114 bytes plus the
+        // path, the REC framing HEADER plus 12.
+        let room = MTU_MIN - (HEADER + 12 + 114 + "_node".len());
+        // Counters and down IDs are best effort: drop them one at a time.
+        let mut data = v.to_string();
+        while data.len() > room && v["diag"].as_object().is_some_and(|d| !d.is_empty()) {
+            let d = v["diag"].as_object_mut().unwrap();
+            let last = d.keys().next_back().unwrap().clone();
+            d.remove(&last);
+            data = v.to_string();
+        }
+        while data.len() > room && v["down"].as_array().is_some_and(|d| !d.is_empty()) {
+            v["down"].as_array_mut().unwrap().pop();
+            data = v.to_string();
+        }
+        let mut dropped = vec![];
+        while data.len() > room && v["addr"].as_array().is_some_and(|a| a.len() > 1) {
+            dropped.push(v["addr"].as_array_mut().unwrap().pop().unwrap());
+            data = v.to_string();
+        }
+        if !dropped.is_empty() {
+            self.log(
+                "addr",
+                json!({"level":"warn","reason":"status exceeds one datagram, set prefer or advertise","dropped":dropped}),
+            );
+        }
+        data
+    }
+    /// Rebuild candidate addresses. Each address belongs to one member (D-04):
+    /// manifest entries and own endpoints are fixed; a status address goes to
+    /// its only claimant, else to the member last heard from it, else to its
+    /// previous holder, else to nobody until one member proves it.
     fn routes(&mut self) {
-        self.routes.clear();
+        let old = std::mem::take(&mut self.routes);
+        let mut fixed: BTreeMap<SocketAddr, Id> = BTreeMap::new();
         for (&a, m) in &self.db.members {
-            let mut list = self.status_of(a).map(|s| s.addr).unwrap_or_default();
-            list.extend(&m.addr);
+            for x in &m.addr {
+                fixed.entry(*x).or_insert(a);
+            }
+        }
+        for x in &self.cfg.addrs {
+            fixed.insert(*x, self.db.own);
+        }
+        let statuses: Vec<_> = self
+            .db
+            .members
+            .keys()
+            .map(|&a| (a, self.status_of(a)))
+            .collect();
+        self.mtus = statuses
+            .iter()
+            .filter_map(|(a, s)| Some((*a, s.as_ref()?.mtu.as_u64()? as usize)))
+            .filter(|(_, m)| (MTU_MIN..=MTU_MAX).contains(m))
+            .collect();
+        let status: BTreeMap<Id, Vec<SocketAddr>> = statuses
+            .into_iter()
+            .map(|(a, s)| (a, s.map(|s| s.addr).unwrap_or_default()))
+            .collect();
+        let mut claims: BTreeMap<SocketAddr, Vec<Id>> = BTreeMap::new();
+        for (&a, list) in &status {
+            for x in list {
+                claims.entry(*x).or_default().push(a);
+            }
+        }
+        let holder = |x: &SocketAddr| -> Option<Id> {
+            if let Some(&o) = fixed.get(x) {
+                return Some(o);
+            }
+            let c = &claims[x];
+            if let [only] = c[..] {
+                return Some(only);
+            }
+            if let Some(s) = self.seen.get(x).filter(|s| c.contains(s)) {
+                return Some(*s);
+            }
+            let held: Vec<_> = c
+                .iter()
+                .filter(|b| old.get(*b).is_some_and(|l| l.contains(x)))
+                .collect();
+            if let [only] = held[..] {
+                return Some(*only);
+            }
+            None
+        };
+        for (&a, m) in &self.db.members {
+            let mut list: Vec<SocketAddr> = status[&a]
+                .iter()
+                .filter(|x| holder(x) == Some(a))
+                .copied()
+                .collect();
+            list.extend(m.addr.iter().filter(|x| fixed[*x] == a));
             if a == self.db.own {
                 list.extend(&self.cfg.addrs)
             }
@@ -262,9 +403,14 @@ impl Node {
                     .position(|p| matches(x.ip(), p))
                     .unwrap_or(usize::MAX)
             });
-            list.dedup();
+            let mut unique = BTreeSet::new();
+            list.retain(|x| unique.insert(*x));
             self.routes.insert(a, list);
         }
+        let bootstrap = &self.cfg.bootstrap;
+        self.seen.retain(|x, _| {
+            claims.contains_key(x) || fixed.contains_key(x) || bootstrap.contains(x)
+        });
     }
     fn addr(&self, a: Id) -> Option<SocketAddr> {
         let list = self.routes.get(&a)?;
@@ -276,16 +422,29 @@ impl Node {
             .copied()
             .or_else(|| list.get(self.seed as usize % list.len().max(1)).copied())
     }
+    /// The largest datagram for peer `a`: the smaller of both MTUs, MTU_MIN
+    /// while its status names none (D-14).
+    /// A peer that restarted may have lowered its MTU: before its first
+    /// datagram and until its next status is stored it gets MTU_MIN.
+    fn mtu(&self, a: Id) -> usize {
+        if self.restarted.contains(&a) || self.peers.get(&a).is_none_or(|p| p.epoch.is_none()) {
+            return MTU_MIN;
+        }
+        self.mtus
+            .get(&a)
+            .map_or(MTU_MIN, |m| (*m).min(self.cfg.mtu))
+    }
     fn send(&mut self, to: SocketAddr, m: Msg) {
         let b = m.encode(self.db.own, self.cfg.epoch);
         self.log("send", json!({"peer":to,"msg_id":m.number(),"type":b[1]}));
         self.out.push(Command::SendUdp(to, b))
     }
+    /// Send outside a peer queue, to an endpoint whose MTU is not known.
     fn direct(&mut self, to: SocketAddr, r: &Record) {
-        if r.raw.len() + HEADER + 12 <= self.cfg.mtu {
+        if r.raw.len() + HEADER + 12 <= MTU_MIN {
             self.send(to, Msg::Rec(0, 0, vec![r.raw.to_vec()]))
         } else {
-            let size = self.cfg.mtu - FRAG_HEADER;
+            let size = MTU_MIN - FRAG_HEADER;
             for (i, b) in r.raw.chunks(size).enumerate() {
                 self.send(
                     to,
@@ -311,6 +470,7 @@ impl Node {
     }
     fn flush(&mut self, a: Id) {
         let Some(to) = self.addr(a) else { return };
+        let mtu = self.mtu(a);
         let Some(p) = self.peers.get_mut(&a) else {
             return;
         };
@@ -318,12 +478,13 @@ impl Node {
             return;
         }
         let ack = p.ack(self.now, self.input_free.min(INPUT_QUEUE) as u16);
-        let list = p.poll(self.now, self.cfg.mtu);
+        let list = p.poll(self.now, mtu);
         if p.down {
             self.bad.insert(to, self.now + ADDR_RETRY);
             self.wants.retain(|_, v| v.peer != a);
             self.pages.remove(&a);
             self.offers.remove(&a);
+            self.refused.retain(|(p, _), _| *p != a);
             self.log("down", json!({"peer":hex(&a)}))
         }
         if let Some(m) = ack {
@@ -351,14 +512,18 @@ impl Node {
         if !self.db.active() {
             return;
         }
-        let data = self.status(self.now).to_string();
-        if let Ok(r) = self.write(Write {
+        let data = self.status_value();
+        let result = self.write(Write {
             path: "_node",
             value: data.as_bytes(),
             expires: self.now / 1000 + APP_TTL,
             props: &[],
             flags: 2,
-        }) {
+        });
+        if let Err(e) = &result {
+            self.log("status", json!({"level":"error","reason":e}));
+        }
+        if let Ok(r) = result {
             self.node_due = self.now + NODE_PERIOD;
             for addr in self.cfg.bootstrap.clone() {
                 if !self.routes.values().any(|v| v.contains(&addr)) {
@@ -383,13 +548,19 @@ impl Node {
             return Err("quota");
         }
         let a = self.db.own;
-        let prev = self
-            .db
-            .index
-            .get(&a)
-            .and_then(|m| m.last_key_value())
-            .map_or(0, |(s, _)| *s)
-            .max(self.db.mark(a));
+        // Until the startup window closes a restored snapshot may lack own
+        // records that some peers also lack. Chaining to the old mark would
+        // carry those peers over the gap (D-12), so link only to seq - 1.
+        let prev = if self.settled {
+            self.db
+                .index
+                .get(&a)
+                .and_then(|m| m.last_key_value())
+                .map_or(0, |(s, _)| *s)
+                .max(self.db.mark(a))
+        } else {
+            self.db.next.saturating_sub(1)
+        };
         let r = Record::sign(&self.cfg.key, self.db.next, prev, w)?;
         let old_mark = self.db.mark(a);
         self.db.accept(r.clone(), self.now / 1000)?;
@@ -469,6 +640,7 @@ impl Node {
             json!({"author":hex(&r.author),"seq":r.seq,"path":r.path}),
         );
         if r.path == "_node" {
+            self.restarted.remove(&r.author);
             self.routes();
             if let Some(list) = self.routes.get(&r.author) {
                 for x in list {
@@ -517,12 +689,14 @@ impl Node {
                 self.assemblies.clear(a);
                 self.pages.remove(&a);
                 self.offers.remove(&a);
+                self.refused.retain(|(p, _), _| *p != a);
             }
         }
         self.hints.retain(|id, _| self.db.members.contains_key(id));
         self.wants.clear();
         self.pages.clear();
         self.offers.clear();
+        self.refused.clear();
         self.routes();
         if self.db.active() {
             self.broadcast(&r);
@@ -560,15 +734,35 @@ impl Node {
             self.send(x, Msg::Sum(digest))
         }
     }
-    fn full(&mut self, to: SocketAddr) {
+    fn full(&mut self, to: SocketAddr, mtu: usize) {
         let marks: Vec<_> = self.db.marks.iter().map(|(a, w)| (*a, *w)).collect();
-        let cap = (self.cfg.mtu - HEADER - 2) / 24;
+        let cap = (mtu - HEADER - 2) / 24;
         for (i, b) in marks.chunks(cap).enumerate() {
             self.send(
                 to,
                 Msg::Full(i as u8, marks.len().div_ceil(cap) as u8, b.to_vec()),
             )
         }
+    }
+    /// The highest sequence of `a` that a signature establishes locally. A
+    /// root's marks are manifest serials, which never exceed the installed one.
+    fn verified(&self, a: Id) -> u64 {
+        if self.root(a) {
+            // Another root's last manifest precedes the installed serial.
+            let serial = if a == self.db.signed.author {
+                self.db.signed.seq
+            } else {
+                self.db.signed.seq.saturating_sub(1)
+            };
+            return serial.max(self.db.mark(a));
+        }
+        self.db.mark(a).max(
+            self.db
+                .index
+                .get(&a)
+                .and_then(|idx| idx.last_key_value())
+                .map_or(0, |(n, _)| *n),
+        )
     }
     fn root(&self, a: Id) -> bool {
         self.db
@@ -578,74 +772,113 @@ impl Node {
             .any(|k| unhex(k).is_ok_and(|b| id(&b) == a))
     }
     fn request(&mut self) {
+        self.recover();
         let mut options = BTreeMap::new();
         for (&peer, marks) in &self.offers {
             if self.peers.get(&peer).is_some_and(|p| p.down) {
                 continue;
             }
-            let srtt = self.peers.get(&peer).map_or(0, |p| p.srtt);
+            // An unmeasured peer ranks after every measured one (D-09).
+            let srtt = self
+                .peers
+                .get(&peer)
+                .map(|p| p.srtt)
+                .filter(|s| *s > 0)
+                .unwrap_or(u64::MAX);
             for (&a, &w) in marks {
                 let root = self.root(a);
                 if !root && (!self.db.active() || !self.db.members.contains_key(&a)) {
                     continue;
                 }
-                let recover = a == self.db.own && !self.recovered && w > self.w0;
                 if self.addr(peer).is_none()
-                    || !recover && w <= self.db.mark(a)
+                    || w <= self.db.mark(a)
+                    || self
+                        .refused
+                        .get(&(peer, a))
+                        .is_some_and(|&t| w <= t && t > self.verified(a))
                     || self.wants.values().any(|x| x.author == a)
                 {
                     continue;
                 }
-                let order = (!root, !recover, a);
+                let order = (!root, a);
                 let best = options.entry(order).or_insert((srtt, peer));
                 *best = (*best).min((srtt, peer))
             }
         }
-        for ((not_root, normal, a), (_, peer)) in options {
+        for ((_, a), (_, peer)) in options {
             if self.wants.len() >= WANT_PARALLEL {
                 break;
             }
-            let Some(to) = self.addr(peer) else { continue };
-            let full = not_root
-                && normal
-                && a != self.db.own
-                && self
-                    .status_of(a)
-                    .is_none_or(|s| s.at.saturating_add(STALE_AFTER) < self.now / 1000);
-            let from = if full {
-                0
-            } else if normal {
-                self.db.mark(a)
-            } else {
-                self.w0
-            };
-            self.serial = self.serial.wrapping_add(1).max(1);
-            let w = self.serial;
-            self.wants.insert(
-                w,
-                Want {
-                    ceiling: self.offers[&peer][&a],
-                    peer,
-                    author: a,
-                    from,
-                    full,
-                    last: self.now,
-                    seen: Default::default(),
-                    partial: Default::default(),
-                },
-            );
-            self.log(
-                if full { "resync" } else { "want" },
-                json!({"want_id":w,"author":hex(&a),"from":from,"peer":hex(&peer)}),
-            );
-            self.send(to, Msg::Want(w, a, from))
+            self.want(peer, a, self.db.mark(a))
         }
     }
-    fn answer(&mut self, peer: Id, w: u32, a: Id, from: u64) {
-        let to = self.db.mark(a);
-        if to <= from {
+    /// During the startup window ask every reachable member for the own
+    /// records it holds above the startup watermark, including those above
+    /// its mark for this node (D-12).
+    fn recover(&mut self) {
+        if self.settled || !self.db.active() {
             return;
         }
+        let own = self.db.own;
+        let mut peers: Vec<_> = self
+            .db
+            .members
+            .keys()
+            .filter(|&&p| {
+                p != own
+                    && !self.tried.contains(&p)
+                    && self.addr(p).is_some()
+                    && !self.peers.get(&p).is_some_and(|x| x.down)
+            })
+            .map(|&p| {
+                let srtt = self.peers.get(&p).map(|x| x.srtt).filter(|s| *s > 0);
+                (srtt.unwrap_or(u64::MAX), p)
+            })
+            .collect();
+        peers.sort();
+        for (_, p) in peers {
+            if self.wants.len() >= WANT_PARALLEL {
+                break;
+            }
+            self.tried.insert(p);
+            self.want(p, own, self.w0)
+        }
+    }
+    fn want(&mut self, peer: Id, a: Id, from: u64) {
+        let Some(to) = self.addr(peer) else { return };
+        self.serial = self.serial.wrapping_add(1).max(1);
+        let w = self.serial;
+        self.wants.insert(
+            w,
+            Want {
+                ceiling: 0,
+                peer,
+                author: a,
+                from,
+                last: self.now,
+                partial: Default::default(),
+            },
+        );
+        self.log(
+            "want",
+            json!({"want_id":w,"author":hex(&a),"from":from,"peer":hex(&peer)}),
+        );
+        self.send(to, Msg::Want(w, a, from))
+    }
+    fn answer(&mut self, peer: Id, w: u32, a: Id, from: u64) {
+        let mut to = self.db.mark(a);
+        // The author recovering its own records gets every record held
+        // above from, also above the mark, and always a DONE (D-12).
+        let own = a == peer;
+        if own {
+            if from == u64::MAX {
+                return;
+            }
+            to = to.max(from)
+        } else if to <= from {
+            return;
+        }
+        let top = if own { u64::MAX } else { to };
         let p = self.peers.entry(peer).or_default();
         if !p.can_stream(w) {
             return;
@@ -653,7 +886,7 @@ impl Node {
         if a == self.db.signed.author {
             p.enqueue(self.db.signed.clone(), w)
         } else if let Some(idx) = self.db.index.get(&a) {
-            for (_, path) in idx.range(from + 1..=to) {
+            for (_, path) in idx.range(from + 1..=top) {
                 p.enqueue(self.db.get(a, path).unwrap().clone(), w)
             }
         }
@@ -667,42 +900,26 @@ impl Node {
             || !stream.partial.is_empty()
             || self.db.mark(a) < from
             || to < from
-            || to > stream.ceiling.max(self.db.mark(a))
-            || a == self.db.own
-                && to
-                    > self.db.mark(a).max(
-                        self.db
-                            .index
-                            .get(&a)
-                            .and_then(|idx| idx.last_key_value())
-                            .map_or(0, |(n, _)| *n),
-                    )
         {
             return Err("stream");
         }
-        let stream = self.wants.remove(&w).unwrap();
-        if stream.full {
-            let remove: Vec<_> = self
-                .db
-                .records
-                .iter()
-                .filter(|((id, path), r)| *id == a && r.seq <= to && !stream.seen.contains(path))
-                .map(|(t, _)| t.clone())
-                .collect();
-            for t in remove {
-                self.db.remove(&t)
-            }
-            self.routes()
+        if to > stream.ceiling.max(self.verified(a)) {
+            return Err("unverified");
         }
+        self.wants.remove(&w);
         if a == self.db.own {
-            self.recovered = true;
+            self.asked.insert(peer);
             self.db.next = self.db.next.max(to.saturating_add(1));
             if self.db.next >= self.db.bound {
                 self.reserve()?
             }
         }
+        // Inside the startup window only settle raises the own mark: a DONE
+        // could otherwise carry it over a tail another peer still holds.
         let old_mark = self.db.mark(a);
-        self.db.advance(a, to);
+        if a != self.db.own || self.settled {
+            self.db.advance(a, to);
+        }
         if self.db.mark(a) != old_mark {
             self.log(
                 "w",
@@ -713,6 +930,7 @@ impl Node {
             "done",
             json!({"want_id":w,"author":hex(&a),"from":from,"to":to}),
         );
+        self.settle();
         self.apply();
         self.request();
         Ok(())
@@ -725,12 +943,6 @@ impl Node {
                 return Err("stream");
             }
             s.last = self.now;
-            if s.full {
-                s.seen.insert(r.path.clone());
-                if s.seen.len() > QUOTA_TOPICS + RESERVE_TOPICS {
-                    return Err("quota");
-                }
-            }
         }
         if r.path == "_manifest" {
             return self.install(r);
@@ -742,8 +954,8 @@ impl Node {
         let before = self.db.mark(a);
         let clones = self.db.clones;
         let result = self.db.accept(r.clone(), self.now / 1000);
-        // The responder samples its watermark at WANT time, which can be
-        // newer than the offer. Signed records also establish this bound.
+        // Only signed records raise the bound for DONE. The responder's
+        // summary and DONE are not evidence (D-03).
         if matches!(result, Ok(()) | Err("expired" | "stale" | "dup"))
             && let Some(stream) = self.wants.get_mut(&w)
         {
@@ -827,11 +1039,15 @@ impl Node {
         let Ok(r) = Record::parse(&list[0]) else {
             return false;
         };
+        if r.path != "_node" || r.value().len() > NODE_MAX {
+            return false;
+        }
         let Ok(s) = serde_json::from_slice::<Status>(r.value()) else {
             return false;
         };
         let now = self.now / 1000;
         r.path == "_node"
+            && s.addr.len() <= NODE_ADDRS
             && r.author == a
             && r.expires > now
             && r.expires <= now + TTL_MAX + CLOCK_SKEW
@@ -849,7 +1065,7 @@ impl Node {
         }
     }
     fn handle(&mut self, from: SocketAddr, b: &[u8]) -> Check<()> {
-        let (a, epoch, m) = Msg::parse(b, self.cfg.mtu)?;
+        let (a, epoch, m) = Msg::parse(b, MTU_MAX)?;
         if a == self.db.own {
             return Err("addr");
         }
@@ -863,23 +1079,36 @@ impl Node {
             }
             return Err("member");
         }
-        if self
+        // A signed status sent from an address proves it, since the overlay
+        // authenticates sources. A proof takes an address from a claim that
+        // only another status makes; manifest entries and own endpoints stay.
+        let fixed = self.cfg.addrs.contains(&from)
+            || self
+                .db
+                .members
+                .iter()
+                .any(|(o, m)| *o != a && m.addr.contains(&from));
+        let held = self
             .routes
             .iter()
-            .any(|(other, v)| *other != a && v.contains(&from))
-        {
+            .any(|(other, v)| *other != a && v.contains(&from));
+        if fixed {
             return Err("addr");
         }
         let list = &self.routes[&a];
-        if !(list.contains(&from)
-            || list.is_empty() && self.cfg.bootstrap.contains(&from)
-            || self.new_address(from, a, &m))
-        {
+        let known = list.contains(&from) || list.is_empty() && self.cfg.bootstrap.contains(&from);
+        // A status address that nobody holds is accepted from its claimant.
+        let claimed = !held && !known && self.status_of(a).is_some_and(|s| s.addr.contains(&from));
+        let proof = (held || !known && !claimed) && self.new_address(from, a, &m);
+        if held && !proof || !(known || claimed || proof) {
             return Err("addr");
         }
+        let list = &self.routes[&a];
         if list.is_empty() && self.cfg.bootstrap.contains(&from) {
             self.hints.insert(a, from);
         }
+        // Proof for a contested address; storing the status rebuilds routes.
+        self.seen.insert(from, a);
         self.log("recv", json!({"peer":hex(&a),"msg_id":m.number()}));
         if !self.db.active()
             && !matches!(
@@ -891,12 +1120,17 @@ impl Node {
         }
         let p = self.peers.entry(a).or_default();
         let up = p.down;
+        // A first contact or a new epoch may come with a lower MTU (D-14).
+        if p.epoch != Some(epoch) {
+            self.restarted.insert(a);
+        }
         if p.epoch.is_some_and(|e| e != epoch) {
             *p = Peer::default();
             self.assemblies.clear(a);
             self.wants.retain(|_, s| s.peer != a);
             self.pages.remove(&a);
             self.offers.remove(&a);
+            self.refused.retain(|(p, _), _| *p != a);
         }
         p.epoch = Some(epoch);
         p.down = false;
@@ -906,6 +1140,7 @@ impl Node {
             true
         };
         if up {
+            self.refused.retain(|(p, _), _| *p != a);
             self.log("up", json!({"peer":hex(&a)}));
             self.send(from, Msg::Sum(self.digest()))
         }
@@ -919,16 +1154,7 @@ impl Node {
                     .acknowledged(self.now, &ids, c),
                 Msg::Sum(h) => {
                     if h != self.digest() {
-                        self.full(from)
-                    } else if !self.recovered && self.db.mark(self.db.own) > self.w0 {
-                        // A restart announcement can bridge a sequence gap on
-                        // the peer. Equal marks then hide records absent from
-                        // our old snapshot. Use that peer for the startup WANT.
-                        self.offers
-                            .entry(a)
-                            .or_default()
-                            .insert(self.db.own, self.db.mark(self.db.own));
-                        self.request()
+                        self.full(from, self.mtu(a))
                     }
                 }
                 Msg::Full(page, total, pairs) => {
@@ -959,14 +1185,62 @@ impl Node {
                     self.request()
                 }
                 Msg::Want(w, author, f) => self.answer(a, w, author, f),
-                Msg::Done(_, w, author, f, t) => self.done(a, w, author, f, t)?,
+                Msg::Done(_, w, author, f, t) => {
+                    if let Err(e) = self.done(a, w, author, f, t) {
+                        // A refused DONE ends the stream so another peer can
+                        // answer. The same offer from this peer is not
+                        // requested again until a signed record covers it.
+                        if self.wants.get(&w).is_some_and(|s| s.peer == a) {
+                            self.wants.remove(&w);
+                            if e == "unverified" {
+                                self.refused.insert((a, author), t);
+                            }
+                            self.request();
+                        }
+                        self.flush(a);
+                        return Err(e);
+                    }
+                }
             }
         }
         self.flush(a);
         Ok(())
     }
+    /// Close the startup window once every reachable member has answered
+    /// the own WANT or START_WAIT has elapsed: raise the own mark over the
+    /// own records held. Peers then catch up by WANT.
+    fn settle(&mut self) {
+        if self.settled {
+            return;
+        }
+        let own = self.db.own;
+        let waiting = self.db.members.keys().any(|&p| {
+            p != own
+                && !self.asked.contains(&p)
+                && self.addr(p).is_some()
+                && !self.peers.get(&p).is_some_and(|x| x.down)
+        });
+        if waiting && self.now < self.start + START_WAIT {
+            return;
+        }
+        self.settled = true;
+        let top = self
+            .db
+            .index
+            .get(&own)
+            .and_then(|m| m.last_key_value())
+            .map_or(0, |(s, _)| *s);
+        let old_mark = self.db.mark(own);
+        if top > old_mark {
+            self.db.advance(own, top);
+            self.log(
+                "w",
+                json!({"author":hex(&own),"from":old_mark,"to":self.db.mark(own)}),
+            )
+        }
+    }
     fn apply(&mut self) {
-        if !self.recovered && self.now < self.start + START_WAIT {
+        if !self.settled {
             return;
         }
         for topic in std::mem::take(&mut self.pending) {
@@ -1064,10 +1338,26 @@ impl Node {
             }
             self.routes();
         }
+        self.recover();
+        self.settle();
         self.apply();
         self.assemblies.expire(now);
-        self.wants
-            .retain(|_, w| now.saturating_sub(w.last) < WANT_TIMEOUT);
+        let idle: Vec<_> = self
+            .wants
+            .iter()
+            .filter(|(_, w)| now.saturating_sub(w.last) >= WANT_TIMEOUT)
+            .map(|(id, w)| (*id, w.peer, w.author))
+            .collect();
+        for (id, peer, author) in idle {
+            self.wants.remove(&id);
+            if author == self.db.own {
+                self.asked.insert(peer);
+            }
+            // An unanswered WANT moves to another peer next cycle (D-09).
+            if let Some(&w) = self.offers.get(&peer).and_then(|o| o.get(&author)) {
+                self.refused.insert((peer, author), w);
+            }
+        }
         if now >= self.node_due && self.db.active() {
             self.announce()
         }

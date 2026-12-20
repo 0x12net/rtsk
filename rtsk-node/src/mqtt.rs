@@ -165,9 +165,35 @@ struct State {
     wake: watch::Sender<()>,
     cfg: Config,
     auth: Arc<Semaphore>,
-    fail: Mutex<BTreeMap<IpAddr, (Instant, u64)>>,
+    fail: Mutex<Throttle>,
     token: AtomicU64,
     own: Id,
+}
+/// Failed logins per client address. After a failure the address waits 1 s,
+/// doubling up to 30 s; logins during the wait are refused before Argon2.
+#[derive(Default)]
+struct Throttle(BTreeMap<IpAddr, (Instant, u64)>);
+impl Throttle {
+    fn blocked(&mut self, ip: IpAddr, now: Instant) -> bool {
+        self.0
+            .retain(|_, (t, _)| now.saturating_duration_since(*t) < Duration::from_secs(300));
+        self.0
+            .get(&ip)
+            .is_some_and(|(t, d)| now.saturating_duration_since(*t) < Duration::from_secs(*d))
+    }
+    fn failed(&mut self, ip: IpAddr, now: Instant) {
+        let delay = self.0.get(&ip).map_or(1, |(_, n)| (2 * n).min(30));
+        if self.0.len() >= 4096
+            && !self.0.contains_key(&ip)
+            && let Some(old) = self.0.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| *k)
+        {
+            self.0.remove(&old);
+        }
+        self.0.insert(ip, (now, delay));
+    }
+    fn passed(&mut self, ip: IpAddr) {
+        self.0.remove(&ip);
+    }
 }
 struct Value(rtsk_core::record::Record);
 impl AsRef<[u8]> for Value {
@@ -443,34 +469,29 @@ async fn login(
     if c.id.is_empty() && !c.clean {
         return Err(0x85);
     }
+    if state.fail.lock().unwrap().blocked(ip, Instant::now()) {
+        return Err(0x86);
+    }
     let u = state.cfg.users.iter().find(|u| u.name == c.user);
     let hash = u.or(state.cfg.users.first()).ok_or(0x87)?.hash.clone();
     let pass = c.password.take().unwrap_or_default();
     let permit = state.auth.clone().acquire_owned().await.map_err(|_| 0)?;
+    // A burst of logins from one address waits here; once one fails, the rest
+    // are refused without Argon2.
+    if state.fail.lock().unwrap().blocked(ip, Instant::now()) {
+        return Err(0x86);
+    }
     let ok = tokio::task::spawn_blocking(move || {
         let _p = permit;
         verify_password(&pass, &hash) && !pass.is_empty()
     })
     .await
     .map_err(|_| 0)?;
-    let delay = {
-        let mut fail = state.fail.lock().unwrap();
-        fail.retain(|_, (t, _)| t.elapsed().as_secs() < 300);
-        if !ok || u.is_none() {
-            let delay = fail.get(&ip).map_or(1, |(_, n)| (2 * n).min(30));
-            if fail.len() < 4096 {
-                fail.insert(ip, (Instant::now(), delay));
-            }
-            delay
-        } else {
-            fail.remove(&ip);
-            0
-        }
-    };
-    if delay > 0 {
+    let Some(u) = u.filter(|_| ok) else {
+        state.fail.lock().unwrap().failed(ip, Instant::now());
         return Err(0x86);
-    }
-    let u = u.unwrap();
+    };
+    state.fail.lock().unwrap().passed(ip);
     let expand = |list: &Option<Vec<String>>| {
         list.as_ref().map(|l| {
             l.iter()
@@ -510,15 +531,6 @@ async fn serve(s: Arc<State>, socket: TcpStream, ws: bool, ip: IpAddr) {
                 },
                 1,
             );
-            if code == 0x86 {
-                let delay = s
-                    .fail
-                    .lock()
-                    .unwrap()
-                    .get(&ip)
-                    .map_or(1, |(_, delay)| *delay);
-                tokio::time::sleep(Duration::from_secs(delay)).await;
-            }
             let _ = io.send(&connack(code, false, None)).await;
             return;
         }
@@ -684,6 +696,79 @@ mod tests {
     proptest! {#[test]fn ws_fuzz(buf in proptest::collection::vec(any::<u8>(),0..1000)){
     let _=ws::handshake(&buf);let _=ws::Decoder::default().decode(&buf,ws::MAX_FRAME);
     }}
+    #[test]
+    fn failed_logins_pause_the_address() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let other: IpAddr = "127.0.0.2".parse().unwrap();
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let mut f = Throttle::default();
+        assert!(!f.blocked(ip, t));
+        f.failed(ip, t);
+        assert!(f.blocked(ip, t + Duration::from_millis(999)) && !f.blocked(other, t));
+        assert!(!f.blocked(ip, t + s(1)));
+        f.failed(ip, t + s(1));
+        assert!(f.blocked(ip, t + s(2)) && !f.blocked(ip, t + s(3)));
+        for i in 0..8 {
+            f.failed(ip, t + s(10 + i));
+        }
+        assert!(f.blocked(ip, t + s(46)) && !f.blocked(ip, t + s(47)));
+        f.passed(ip);
+        assert!(!f.blocked(ip, t + s(17)));
+        let mut full = Throttle::default();
+        for i in 0..4096u32 {
+            full.failed(
+                std::net::Ipv4Addr::from(i).into(),
+                t + Duration::from_millis(i.into()),
+            );
+        }
+        full.failed(other, t + s(5));
+        assert!(full.blocked(other, t + s(5)) && full.0.len() == 4096);
+        assert!(
+            !full
+                .0
+                .contains_key(&IpAddr::from(std::net::Ipv4Addr::from(0)))
+        );
+    }
+    async fn login_reply(port: u16, password: &[u8]) -> Vec<u8> {
+        let mut body = b"\0\x04MQTT\x05\xc2\0\0\0\0\0".to_vec();
+        field(&mut body, b"app");
+        field(&mut body, password);
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(&packet(16, &body)).await.unwrap();
+        let mut reply = vec![0; 64];
+        let n = timeout(Duration::from_millis(900), s.read(&mut reply))
+            .await
+            .expect("refusal without a delay")
+            .unwrap();
+        reply.truncate(n);
+        reply
+    }
+    #[tokio::test]
+    async fn refused_login_releases_its_slot_at_once() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let cfg = Config {
+            listen: vec![([127, 0, 0, 1], port).into()],
+            users: vec![User {
+                name: "app".into(),
+                hash: hash_password(b"secret"),
+                publish: None,
+                subscribe: None,
+            }],
+            max_connections: 1,
+            ..Default::default()
+        };
+        let _server = start(cfg, [1; 16]).await.unwrap();
+        // Each refusal arrives at once and frees the only slot for the next login.
+        assert_eq!(login_reply(port, b"wrong").await[3], 0x86);
+        assert_eq!(login_reply(port, b"secret").await[3], 0x86);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(login_reply(port, b"secret").await[3], 0);
+    }
     #[test]
     fn hash_limit() {
         let hash = hash_password(b"hello");

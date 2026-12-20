@@ -1,8 +1,10 @@
 # rtsk
 
-A Linux state broker for servers and IoT devices. Every node keeps the latest signed values and serves local MQTT 5.0 clients. Run UDP over yggtail or Tailscale. The overlay must encrypt traffic and authenticate source addresses. Restrict MQTT to trusted local clients.
+A Linux state broker for servers and IoT devices. Every node keeps the latest signed values and serves local MQTT 5.0 clients. Provide mutually reachable UDP endpoints on a private network that encrypts peer traffic and authenticates packet source addresses. Configure the endpoints in rtsk and manage the network separately. Restrict MQTT to trusted local clients.
 
 [Requirements](docs/REQUIREMENTS.md) · [Protocol](docs/PROTOCOL.md) · [MQTT](docs/MQTT.md) · [Verification and limits](docs/VALIDATION.md) · [Stand](stand/README.md)
+
+Supported targets are Linux x86-64 and ARM64. The ARM64 binary has been cross-built. Physical ARM64 testing is outside the release scope.
 
 ## Build
 
@@ -51,7 +53,7 @@ mqtt:
 log: {level: info, format: text}
 ```
 
-Use concrete bootstrap and advertised addresses. Omit advertise for automatic selection. MTU is the UDP payload limit (576–65000). Reserve plain_network for isolated tests. Run `rtsk check`, then `rtsk run`. Check `rtsk status` from the same directory. Logs go to stderr. Use json format for merging by timestamp with scripts/merge-logs.py. Stop with SIGINT or SIGTERM and allow 25 seconds for the snapshot. Preserve data including seq on restarts.
+Use concrete bootstrap and advertised addresses. Omit advertise for automatic selection. MTU is the largest UDP payload this node sends and is published in its status (576–65000); each peer is sent at most the smaller of both values, and every node accepts datagrams up to 65000 bytes. Reserve plain_network for isolated tests. Run `rtsk check`, then `rtsk run`. Check `rtsk status` from the same directory. Logs go to stderr. Use json format for merging by timestamp with scripts/merge-logs.py. Stop with SIGINT or SIGTERM and allow 25 seconds for the snapshot. Preserve data including seq on restarts.
 
 ### Verify replication
 

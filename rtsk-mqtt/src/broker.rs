@@ -92,6 +92,19 @@ fn intersects(a: &str, b: &str, names: &Names) -> bool {
         }
     }
 }
+/// Whether stored properties carry a User Property named `rtsk-source`,
+/// which the broker reserves for the P4 source.
+fn reserved(mut tlv: &[u8]) -> bool {
+    const NAME: &[u8] = b"rtsk-source";
+    while let [ty, a, b, rest @ ..] = tlv {
+        let (v, next) = rest.split_at(usize::from(u16::from_be_bytes([*a, *b])).min(rest.len()));
+        if *ty == 5 && v.len() >= 2 + NAME.len() && v[..2] == [0, 11] && &v[2..13] == NAME {
+            return true;
+        }
+        tlv = next;
+    }
+    false
+}
 fn allowed(acl: &Option<Vec<String>>, t: &Topic, n: &Names) -> bool {
     acl.as_ref()
         .is_none_or(|list| list.iter().any(|f| matches(f, t, n)))
@@ -466,6 +479,9 @@ impl Broker {
             return Err(0x95);
         }
         p.check_payload()?;
+        if reserved(&p.props.tlv) {
+            return Err(0x90);
+        }
         let (a, path) = p.topic.split_once('/').ok_or(0x90)?;
         let target = resolve(a, &self.names).ok_or(0x90)?;
         if path.starts_with('_')
@@ -924,5 +940,52 @@ mod will_tests {
         assert!(b.next(&mut c, 2).unwrap().ends_with(b"bye"));
         b.subscribe(&c, "#".into(), 0, None);
         assert!(b.next(&mut c, 3).unwrap().ends_with(b"signed"));
+    }
+}
+
+#[cfg(test)]
+mod reserved_tests {
+    use super::*;
+    fn user(name: &[u8]) -> Props {
+        let mut raw = vec![38];
+        field(&mut raw, name);
+        field(&mut raw, b"00000000000000000000000000000002:7");
+        properties(&raw, &[38]).unwrap()
+    }
+    #[test]
+    fn reserved_source_is_refused_in_wills_and_publications() {
+        let mut b = Broker::new([1; 16], 16);
+        b.names.insert("me".into(), [1; 16]);
+        let conn = |id: &str| Connect {
+            clean: true,
+            user: "u".into(),
+            id: id.into(),
+            password: None,
+            keep: 15,
+            props: Props::default(),
+            will: None,
+        };
+        let (mut sub, _) = b.open(&conn("sub"), Rights::default(), 1, 0);
+        b.control(
+            &sub,
+            Packet::Subscribe(1, None, vec![("me/cmd/run".into(), 0)]),
+        )
+        .unwrap();
+        let (c, _) = b.open(&conn("evil"), Rights::default(), 2, 0);
+        let publication = |props| Publish {
+            topic: "me/cmd/run".into(),
+            props,
+            value: b"true".to_vec(),
+            flags: 0,
+            id: 0,
+        };
+        assert_eq!(b.route(&c, &publication(user(b"rtsk-source"))), Err(0x90));
+        assert_eq!(
+            b.will(&c, publication(user(b"rtsk-source")), 60, 1),
+            Err(0x90)
+        );
+        assert!(b.next(&mut sub, 2).is_none());
+        assert!(b.route(&c, &publication(user(b"rtsk-sourcex"))).is_ok());
+        assert!(b.route(&c, &publication(user(b"rtsk"))).is_ok());
     }
 }

@@ -1,11 +1,9 @@
-"""Measure unidirectional UDP delay over the isolated two-node overlay."""
+"""Measure unidirectional UDP delay between two isolated IPv6 nodes."""
 import argparse
 import json
 import math
 import os
 from pathlib import Path
-import re
-import shutil
 import subprocess
 import time
 
@@ -16,21 +14,30 @@ def ctl(*args):
     return subprocess.check_output([stand, "--run", os.environ["STAND_RUN"], *map(str, args)], text=True)
 
 
-def tailscale_options():
-    for command in ("headscale", "tailscaled", "tailscale", "openssl"):
-        if not shutil.which(command):
-            raise SystemExit(f"{command} required on PATH for --tailscale")
-    return ["--node-cmd", "{here}/tailscale.sh"]
+def overlay_options():
+    start = os.environ.get("RTSK_OVERLAY_START")
+    if not start or not os.environ.get("RTSK_OVERLAY_INTERFACE"):
+        raise SystemExit("--overlay requires RTSK_OVERLAY_START and RTSK_OVERLAY_INTERFACE")
+    options = ["--node-cmd", start]
+    setup = os.environ.get("RTSK_OVERLAY_SETUP")
+    if setup:
+        options.extend(["--setup", setup])
+    return options
 
 
-def address(i):
+def address(i, interface=None):
+    interface = interface or os.environ["RTSK_OVERLAY_INTERFACE"]
     for _ in range(60):
-        ips = ctl("exec", i, "--", "ip", "-6", "addr")
-        found = re.search(r"inet6 ((?:fda1:b2c3|fd7a:115c:a1e0):[a-f0-9:]+)/", ips)
-        if found:
-            return found.group(1)
+        devices = json.loads(ctl("exec", i, "--", "ip", "-j", "-6", "address", "show"))
+        addresses = [entry["local"] for dev in devices if dev["ifname"] == interface
+                     for entry in dev.get("addr_info", []) if entry["scope"] == "global"
+                     and not entry.get("tentative") and not entry.get("dadfailed")]
+        if len(addresses) == 1:
+            return addresses[0]
+        if len(addresses) > 1:
+            raise RuntimeError(f"multiple global IPv6 addresses on {interface} at node {i}")
         time.sleep(.5)
-    raise RuntimeError("overlay unavailable")
+    raise RuntimeError(f"no usable IPv6 address on {interface} at node {i}")
 
 
 def stat():
@@ -39,8 +46,8 @@ def stat():
     return node["cpu_usec"], int(rss)
 
 
-def measure(count, interval):
-    dest, sender = address(1), address(2)
+def measure(count, interval, interface):
+    dest, sender = address(1, interface), address(2, interface)
     read = """import time,socket,sys
 s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM)
 s.bind((sys.argv[1],7400))
@@ -71,14 +78,13 @@ for i in range(int(sys.argv[2])):
 if __name__ == "__main__":
     os.environ["WEAK_NODE"] = "1"
     parser=argparse.ArgumentParser()
-    parser.add_argument("--tailscale",action="store_true")
-    if parser.parse_args().tailscale:
-        ctl("up",3,"--ipv6","--cpu",20,*tailscale_options())
-    else:
-        ctl("up",2,"--ipv6","--cpu",20,"--setup","{here}/overlay.sh setup {run} {n}",
-            "--node-cmd","{here}/overlay.sh start")
+    parser.add_argument("--overlay", action="store_true", help="use the configured external overlay")
+    args = parser.parse_args()
+    options = overlay_options() if args.overlay else []
+    interface = os.environ["RTSK_OVERLAY_INTERFACE"] if args.overlay else "eth0"
+    ctl("up", 2, "--ipv6", "--cpu", 20, *options)
     try:
-        address(2)
+        address(2, interface)
         time.sleep(4)
         for mode in ["idle","3 Hz"]:
             cpu,_=stat()
@@ -86,11 +92,11 @@ if __name__ == "__main__":
             if mode=="idle":
                 time.sleep(12)
             else:
-                measure(36,1/3)
+                measure(36,1/3,interface)
             after,rss=stat()
             print(mode,rss,"KiB", (after-cpu)/(time.monotonic()-start)/10000,"%")
         for loss in (0,5):
             ctl("netem","1","loss",f"{loss}%")
-            measure(2000,.005)
+            measure(2000,.005,interface)
     finally:
         ctl("down")

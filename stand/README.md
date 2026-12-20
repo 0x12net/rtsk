@@ -10,10 +10,10 @@ python3 stand/scenario.py delivery --loss 5 --samples 40
 python3 stand/scenario.py revoke --loss 5
 python3 stand/scenario.py restart
 cargo test --release -p rtsk-sim mixed_load_hour -- --ignored
-YGGTAIL=/absolute/path/to/yggtail python3 stand/scenario.py delivery --overlay
+python3 stand/scenario.py delivery --overlay
 ```
 
-The default is 30 network namespaces behind a bridge. Each has its own localhost MQTT broker and an independent MQTT 5 watcher. The scenario invokes admin, invite and join using private terminals, then appends local listen settings and an isolated bench user to the generated configurations. Underlay delay is 1–20 ms. Add `--overlay` for yggtail, which requires /dev/net/tun. The two-node overlay trial is in [OVERLAY](../docs/OVERLAY.md).
+The default is 30 network namespaces behind a bridge. Each has its own localhost MQTT broker and an independent MQTT 5 watcher. The scenario invokes admin, invite and join using private terminals, then appends local listen settings and an isolated bench user to the generated configurations. Underlay delay is 1–20 ms. Add `--overlay` to use an external overlay configured as described below. The two-node overlay trial is in [OVERLAY](../docs/OVERLAY.md).
 
 | Scenario | Checks |
 |---|---|
@@ -40,28 +40,23 @@ In the weak trial each author keeps four large records live. Its remaining 220 q
 
 Run `RTSK_SIM_HOURS=72 cargo test --release -p rtsk-sim --test scenarios mixed_load_hour -- --ignored` for the extended virtual run. To use the optional clients on a private three-process test, put mosquitto_sub and mosquitto_pub on PATH and run `python3 rtsk-node/tests/network.py "$PWD/target/release/rtsk" --external` with paho-mqtt 2 available. It checks QoS 2 publication, QoS 1 replay, binary correlation data, content type, expiry and delivery in both directions.
 
-Run `python3 stand/endurance.py .local/stand-results/endurance-24h` with a fresh output directory for the 24-hour process test. Two local nodes exchange retained updates every ten seconds, take snapshots every minute and restart in turn every hour. Each restart checks replay from the other author. The runner saves periodic process counters in samples.jsonl and writes result.json after successful completion.
+Run `python3 stand/endurance.py .local/stand-results/endurance-next` with a fresh output directory for the 24-hour process test. Two local nodes exchange retained updates every ten seconds, take snapshots every minute and restart in turn every hour. Each restart checks replay from the other author. The runner saves periodic process counters in samples.jsonl and writes result.json after successful completion.
 
 On an authorized ARM64 device with a native binary, `RTSK_BIN=/path/to/rtsk scripts/check-device.sh` exercises enrollment, replication, MQTT and revocation over loopback. The script needs Python 3 and temporary disk space.
 
 ## Small updates during catch-up
 
 ```sh
-YGGTAIL=/absolute/path/to/yggtail python3 stand/scenario.py mixed --overlay --loss 0
-YGGTAIL=/absolute/path/to/yggtail python3 stand/scenario.py mixed --overlay --loss 5
+python3 stand/scenario.py mixed --overlay --loss 0
+python3 stand/scenario.py mixed --overlay --loss 5
 ```
 
 With the default 30 members, the last node and its overlay share a 384 MiB memory cap and 20% of a CPU core. Isolate this node while nodes 1–15 each publish two 1,048,400-byte records. Require all 29 connected subscribers to receive the complete set. Restore node 30 with a 10 Mbit/s ingress cap and apply the selected loss only to this ingress. All links have 1–20 ms delay. After the first recovered record, nodes 16–29 each publish three fresh 512-byte values on unique topics at ten-second intervals.
 
 The report separates node 30 from the slowest receipt per publication across the other 29 subscribers. It also counts updates sent before node 30 finished receiving the bulk data. Latencies use first deliveries and nearest-rank percentiles. Missing values remain in the expected count and fail the trial. The 100 ms and six-second counts describe this mixed workload, separate from the C1 and C2 pilot criteria. Retx counts all brokers since startup, including the preparation and isolation phases.
 
-## Tailscale delivery
+## External overlay
 
-Install the official Linux binaries `headscale`, `tailscale`, `tailscaled` and `openssl` on PATH. Tested with Headscale 0.29.8 and Tailscale 1.106.6. The last namespace hosts Headscale with a private certificate, temporary enrollment key and embedded DERP. Each broker uses its own Linux TUN interface and an address assigned by Headscale. This exercises native UDP and preserves source addresses. Tailscale's userspace-networking proxy mode has no kernel interface for RTSK to bind.
+Set `RTSK_OVERLAY_START` to the command that launches the overlay process in each node namespace. Set `RTSK_OVERLAY_INTERFACE` to the interface it creates there. Give each node one global-scope IPv6 address on that interface. The optional `RTSK_OVERLAY_SETUP` command prepares the run before the node processes start. These commands accept the same placeholders as the stand's `up --node-cmd` and `--setup` options. Run `python3 stand/stand.py up --help` for the available placeholders.
 
-```sh
-python3 stand/scenario.py delivery --nodes 3 --samples 1 --tailscale
-STAND_RUN=$(mktemp -d) python3 stand/measure.py --tailscale
-```
-
-Keep the run directory private and remove it after inspection. It contains disposable credentials. The probe checks that received UDP datagrams come from the sender's advertised overlay IPv6 address.
+Run `STAND_RUN=$(mktemp -d) python3 stand/measure.py --overlay` to measure the configured two-node overlay. Omit `--overlay` to measure the stand's IPv6 bridge. The probe checks the UDP source address on each received datagram. Keep the run directory private.

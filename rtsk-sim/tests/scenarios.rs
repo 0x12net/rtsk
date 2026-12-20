@@ -432,6 +432,9 @@ fn cpu_dip() {
 #[test]
 #[ignore]
 fn expired_tombstone_after_author_loses_snapshot() {
+    // A node restored from an old snapshot keeps a record whose tombstone
+    // has expired until the record itself expires: no stream deletes
+    // records (D-11). The copy must not spread back to the other nodes.
     let mut s = Sim::new(3, 33, link(0.));
     s.run(1000);
     s.publish(0, 0, "orphan", b"old", Some(TTL_MAX as u32))
@@ -454,7 +457,17 @@ fn expired_tombstone_after_author_loses_snapshot() {
     s.restart(2, &stale, false);
     assert!(s.node(2).db.get(s.id(0), "orphan").is_some());
     s.run(2 * SUM_PERIOD);
-    assert!(s.node(2).db.get(s.id(0), "orphan").is_none());
+    assert!(s.node(2).db.get(s.id(0), "orphan").is_some());
+    for i in 0..2 {
+        assert!(s.node(i).db.get(s.id(0), "orphan").is_none())
+    }
+    for i in 0..3 {
+        s.set_clock(i, (TTL_MAX as i64 + 86400) * 1000)
+    }
+    s.run(2 * SUM_PERIOD);
+    for i in 0..3 {
+        assert!(s.node(i).db.get(s.id(0), "orphan").is_none())
+    }
 }
 
 /// One or more hours of continuous updates with overlapping link, CPU and restart faults.
@@ -514,4 +527,63 @@ fn mixed_load_hour() {
             vec![(rounds - 15) as u8; 65536]
         );
     }
+}
+#[test]
+#[ignore]
+fn restart_from_old_snapshot_does_not_bridge_a_lost_tail() {
+    // D-12: the author and a third node both miss "second". The author's
+    // first writes after the restart must not carry the third node's mark
+    // over that tail.
+    let mut s = Sim::new(3, 55, link(0.));
+    // Let the startup window close and one summary cycle chain the marks.
+    s.run(START_WAIT + SUM_PERIOD + 1000);
+    put(&mut s, 0, "first", b"snapshot");
+    s.run(2000);
+    let old = s.node(0).snapshot();
+    let p = s.node(2).snapshot();
+    s.stop(2);
+    put(&mut s, 0, "second", b"lost tail");
+    s.run(2000);
+    s.restart(0, &old, false);
+    s.restart(2, &p, false);
+    put(&mut s, 0, "latest", b"new");
+    s.run(START_WAIT + 3 * SUM_PERIOD);
+    for i in 0..3 {
+        let db = &s.node(i).db;
+        assert!(db.get(s.id(0), "second").is_some(), "node {i}");
+        assert!(db.get(s.id(0), "latest").is_some(), "node {i}");
+    }
+}
+#[test]
+#[ignore]
+fn mixed_mtus_push_and_repair() {
+    // D-14: node 3 and its paths carry at most 576 bytes; the others 1200.
+    let mut s = Sim::new(4, 77, link(0.));
+    s.set_mtu(3, MTU_MIN);
+    s.restart(3, &[], true);
+    s.run(START_WAIT + SUM_PERIOD + 1000);
+    for i in 0..4 {
+        put(&mut s, i, &format!("live/{i}"), &[i as u8; 1000]);
+    }
+    s.run(5000);
+    for i in 0..4 {
+        for j in 0..4 {
+            assert!(
+                s.node(j).db.get(s.id(i), &format!("live/{i}")).is_some(),
+                "{i} to {j}"
+            );
+        }
+    }
+    let snapshot = s.node(3).snapshot();
+    s.stop(3);
+    for k in 0..5 {
+        put(&mut s, 1, &format!("missed/{k}"), &[k; 1100]);
+    }
+    s.run(1000);
+    s.restart(3, &snapshot, false);
+    converge(&mut s);
+    for k in 0..5 {
+        assert!(s.node(3).db.get(s.id(1), &format!("missed/{k}")).is_some());
+    }
+    assert!(s.converged());
 }

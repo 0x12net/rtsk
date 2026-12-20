@@ -4,6 +4,15 @@ pub const VALUE_MAX: usize = 1 << 20;
 pub const MAX_RECORD: usize = VALUE_MAX + 65536;
 pub const PROPS_MAX: usize = 1024;
 pub const MANIFEST_MAX: usize = 65536;
+/// Limits of a `_node` status value and its address list.
+pub const NODE_MAX: usize = 8192;
+/// Smallest and largest UDP payload a node may configure; every node accepts
+/// datagrams up to MTU_MAX and sends a peer at most its advertised MTU.
+pub const MTU_MIN: usize = 576;
+pub const MTU_MAX: usize = 65000;
+pub const NODE_ADDRS: usize = 8;
+/// Down peers listed in the own status.
+pub const NODE_DOWN: usize = 64;
 pub const QUOTA_TOPICS: usize = 256;
 pub const QUOTA_BYTES: usize = 4 << 20;
 pub const RESERVE_TOPICS: usize = 16;
@@ -27,7 +36,6 @@ pub const REASSEMBLY_TIMEOUT: u64 = 30000;
 pub const SUM_PERIOD: u64 = 30000;
 pub const WANT_PARALLEL: usize = 4;
 pub const WANT_TIMEOUT: u64 = 10000;
-pub const STALE_AFTER: u64 = 2 * 86400;
 pub const ADDR_RETRY: u64 = 60000;
 pub const ADDR_CHECK: u64 = 30000;
 pub const MANIFEST_REPLY: u64 = 60000;

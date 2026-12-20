@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from measure import address, ctl, tailscale_options
+from measure import address, ctl, overlay_options
 from stand import sock_path
 
 HERE = Path(__file__).resolve().parent
@@ -467,14 +467,8 @@ if __name__=="__main__":
     p.add_argument("--nodes",type=int,default=30,choices=range(3,31))
     p.add_argument("--samples",type=int,default=3)
     p.add_argument("--loss",type=int,default=0)
-    overlay=p.add_mutually_exclusive_group()
-    overlay.add_argument("--overlay",action="store_true")
-    overlay.add_argument("--tailscale",action="store_true",help="Headscale and Tailscale with native UDP via tailscale0")
+    p.add_argument("--overlay",action="store_true",help="use the configured external overlay")
     args=p.parse_args()
-    if args.tailscale:
-        if args.test!="delivery":
-            p.error("Tailscale supports the delivery scenario")
-        args.overlay=True
     if not 1<=args.samples<=255:
         p.error("--samples must be 1..255 to stay within topic quota")
     os.umask(0o077)
@@ -489,13 +483,11 @@ if __name__=="__main__":
     jobs,logs,endpoints,ids={},{},{},{}
     phc=subprocess.check_output([BIN,"passwd"],input="stand-password\n",text=True).strip()
     opts=["--ipv6","--netem",f"delay 1-20ms loss {0 if args.test=='mixed' else args.loss}%"]
-    if args.tailscale:
-        opts.extend(tailscale_options())
-    elif args.overlay:
-        opts.extend(["--setup","{here}/overlay.sh setup {run} {n}","--node-cmd","{here}/overlay.sh start"])
+    if args.overlay:
+        opts.extend(overlay_options())
     else:
         opts.append("--no-start")
-    ctl("up",args.nodes+int(args.test=="join")+int(args.tailscale),*opts)
+    ctl("up",args.nodes+int(args.test=="join"),*opts)
     try:
         if args.test in ("weak","mixed"):
             ctl("cpu",args.nodes,20)

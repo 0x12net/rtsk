@@ -1,4 +1,4 @@
-"""Regression for shared neighbor pressure and yggtail link-local partitions."""
+"""Regression for shared neighbor pressure and link-local partitions."""
 import json
 import os
 import subprocess

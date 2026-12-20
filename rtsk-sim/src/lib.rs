@@ -92,6 +92,7 @@ struct Slot {
     cpu: Cpu,
     bps: u64,
     wire_us: u64,
+    mtu: usize,
 }
 pub enum Action {
     Load(usize, Vec<u8>),
@@ -174,6 +175,7 @@ impl Sim {
                     cpu: Cpu::default(),
                     bps: 0,
                     wire_us: 0,
+                    mtu: 1200,
                 })
                 .collect(),
             bad: vec![vec![false; n]; n],
@@ -202,6 +204,15 @@ impl Sim {
     pub fn set_clock(&mut self, i: usize, offset: i64) {
         self.slots[i].clock = offset
     }
+    /// Configure node i with `mtu` from its next restart and limit every
+    /// path to and from it to that size.
+    pub fn set_mtu(&mut self, i: usize, mtu: usize) {
+        self.slots[i].mtu = mtu;
+        for j in 0..self.slots.len() {
+            self.links[i][j].mtu = mtu;
+            self.links[j][i].mtu = mtu;
+        }
+    }
     pub fn set_bandwidth(&mut self, i: usize, bps: u64) {
         self.slots[i].bps = bps
     }
@@ -223,7 +234,7 @@ impl Sim {
             key: key(i),
             roots: vec![hex(root().verifying_key().as_bytes())],
             epoch: self.rng.next_u64() as u32,
-            mtu: 1200,
+            mtu: s.mtu,
             addrs: vec![s.addr],
             bootstrap: vec![addr(0)],
             prefer: vec![],

@@ -6,6 +6,10 @@ pub type Topic = (Id, String);
 pub struct Status {
     pub addr: Vec<std::net::SocketAddr>,
     pub at: u64,
+    /// The sender's configured MTU. Anything but an integer in
+    /// MTU_MIN..=MTU_MAX counts as none.
+    #[serde(default)]
+    pub mtu: serde_json::Value,
 }
 pub struct Db {
     pub own: Id,
@@ -142,17 +146,27 @@ impl Db {
             if r.expires <= now {
                 return Err("expired");
             }
-            // A missing request below the watermark was already retired. This
-            // remains true after GC drops the corresponding applied entry.
+            // Below the watermark every current record is present, so a record
+            // for an absent topic was superseded, expired or purged (D-08).
+            // Own records return during recovery and a used sequence is a clone;
+            // a clone of a request is the author's own choice and grants nothing.
             if old.is_none()
+                && !own
                 && r.seq <= self.mark(a)
-                && target(&r.path).is_some_and(|(to, _)| to == self.own)
+                && self.index.get(&a).is_none_or(|i| !i.contains_key(&r.seq))
             {
                 return Err("stale");
             }
             if r.path == "_node" {
+                // Status lies outside the topic quota, so it has its own limits (D-05).
+                if r.value().len() > NODE_MAX {
+                    return Err("format");
+                }
                 let data: Status = serde_json::from_slice(r.value()).map_err(|_| "format")?;
-                if data.addr.is_empty() || data.addr.iter().any(|x| x.ip().is_unspecified()) {
+                if data.addr.is_empty()
+                    || data.addr.len() > NODE_ADDRS
+                    || data.addr.iter().any(|x| x.ip().is_unspecified())
+                {
                     return Err("format");
                 }
                 if data.at > now.saturating_add(CLOCK_SKEW) {
@@ -305,6 +319,68 @@ pub(crate) mod tests {
         let mut bad = d.signed.raw.to_vec();
         *bad.last_mut().unwrap() ^= 1;
         assert_eq!(d.install(Record::parse(&bad).unwrap()), Err("manifest"));
+    }
+    #[test]
+    fn superseded_record_stays_gone_after_expiry() {
+        let (mut d, _) = fixture();
+        let other = SigningKey::from_bytes(&[3; 32]);
+        d.manifest.nodes.push(Member {
+            key: hex(other.verifying_key().as_bytes()),
+            name: "other".into(),
+            addr: vec![],
+            tags: vec![],
+            accept_to: vec![],
+        });
+        d.refresh();
+        d.accept(rec(&other, 1, "a", 1000), 10).unwrap();
+        d.accept(rec(&other, 2, "a", 20), 10).unwrap();
+        d.gc(20);
+        let a = id(other.verifying_key().as_bytes());
+        assert!(d.get(a, "a").is_none());
+        assert_eq!(d.accept(rec(&other, 1, "a", 1000), 21), Err("stale"));
+        assert!(d.get(a, "a").is_none());
+        // A clone of a held sequence still reaches clone handling.
+        d.accept(rec(&other, 3, "b", 1000), 21).unwrap();
+        let clones = d.clones;
+        let _ = d.accept(rec(&other, 3, "c", 1000), 21);
+        assert_eq!(d.clones, clones + 1);
+        // Own records below the own mark return during recovery.
+        let own = SigningKey::from_bytes(&[1; 32]);
+        d.accept(rec(&own, 1, "x", 1000), 21).unwrap();
+        d.accept(rec(&own, 2, "y", 1000), 21).unwrap();
+        d.remove(&(d.own, "x".into()));
+        assert!(d.accept(rec(&own, 1, "x", 1000), 21).is_ok());
+    }
+    #[test]
+    fn node_status_limits() {
+        let (mut d, k) = fixture();
+        let status = |addrs: usize, pad: usize| {
+            let addr: Vec<_> = (0..addrs).map(|i| format!("\"10.0.0.{i}:1\"")).collect();
+            let head = format!(r#"{{"addr":[{}],"at":1,"pad":""#, addr.join(","));
+            format!("{head}{}\"}}", "x".repeat(pad - head.len() - 2))
+        };
+        let write = |seq, value: &str| {
+            Record::sign(
+                &k,
+                seq,
+                seq - 1,
+                Write {
+                    path: "_node",
+                    value: value.as_bytes(),
+                    props: &[],
+                    flags: 2,
+                    expires: 100,
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(status(8, NODE_MAX).len(), NODE_MAX);
+        assert!(d.accept(write(1, &status(8, NODE_MAX)), 10).is_ok());
+        assert_eq!(
+            d.accept(write(2, &status(8, NODE_MAX + 1)), 10),
+            Err("format")
+        );
+        assert_eq!(d.accept(write(3, &status(9, 200)), 10), Err("format"));
     }
     #[test]
     fn clone_and_quota() {

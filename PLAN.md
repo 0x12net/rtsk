@@ -21,8 +21,6 @@ when it starts.
    `MQTT.md`: plan 10; `README.md`); overlay measurements on the mb stand
    (yggtail and tailscaled under the weak device's limits, `OVERLAY.md`);
    cross builds for aarch64, armv7 and MIPS musl.
-7. **Stand** (plan 16): stand in namespaces, modes plain, yggtail,
-   Tailscale; criteria via `rtsk-bench`.
 8. **Weak device and release** (plan 18): measurements under the weak
    device's limits, operator procedures, final check.
 

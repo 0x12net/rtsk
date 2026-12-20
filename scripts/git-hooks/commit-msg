@@ -1,0 +1,3 @@
+#!/bin/sh
+# Commit subjects by branch (see scripts/lint.py).
+exec python3 "$(git rev-parse --show-toplevel)/scripts/lint.py" --message "$1"

@@ -1,0 +1,9 @@
+[package]
+name = "rtsk-core"
+description = "Node core without I/O"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+

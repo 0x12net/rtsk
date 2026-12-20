@@ -1,0 +1,9 @@
+[package]
+name = "rtsk-bench"
+description = "Load and acceptance criteria on the stand"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+

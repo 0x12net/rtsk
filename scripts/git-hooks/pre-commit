@@ -1,0 +1,24 @@
+#!/bin/sh
+# Every commit: no local files, no secrets, rustfmt and lint on staged files
+# (fast, no build). A commit to the main branch `main` (a squashed block)
+# also runs scripts/check.sh: fmt, clippy, tests, lint.
+set -eu
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+[ -n "$staged" ] || exit 0
+local_files=$(echo "$staged" | grep -E '^(CLAUDE\.local\.md|\.local/|\.claude/settings\.local\.json|\.claude/worktrees/)' || true)
+if [ -n "$local_files" ]; then
+    echo "pre-commit: local files must never be committed:" >&2
+    echo "$local_files" >&2
+    exit 1
+fi
+rs_files=$(echo "$staged" | grep '\.rs$' || true)
+if [ -n "$rs_files" ]; then
+    # shellcheck disable=SC2086
+    bad=$(rustfmt --edition 2024 --check -l $rs_files 2>/dev/null || true)
+    [ -z "$bad" ] || { echo "pre-commit: cargo fmt needed: $bad" >&2; exit 1; }
+fi
+# shellcheck disable=SC2086
+python3 scripts/lint.py $staged
+if [ "$(git symbolic-ref --short -q HEAD || true)" = "main" ]; then
+    exec scripts/check.sh
+fi

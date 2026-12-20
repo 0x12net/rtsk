@@ -1,0 +1,16 @@
+# Build outputs
+target/
+__pycache__/
+
+# Secrets and admin working files must never be committed
+*.key
+*.invite
+*.signed
+rtsk-admin/
+
+# Local, machine-specific files
+/CLAUDE.local.md
+/.local/
+/.claude/settings.local.json
+/.claude/worktrees/
+/.claude/scheduled_tasks.lock

@@ -1,0 +1,14 @@
+[package]
+name = "rtsk-node"
+description = "The rtsk node: I/O around the core, config, keys, invites, admin commands, log, CLI"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+rtsk-core.workspace = true
+rtsk-mqtt.workspace = true
+
+[[bin]]
+name = "rtsk"
+path = "src/main.rs"

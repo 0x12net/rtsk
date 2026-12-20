@@ -1,0 +1,9 @@
+[package]
+name = "rtsk-sim"
+description = "Deterministic network simulator"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+rtsk-core.workspace = true

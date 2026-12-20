@@ -453,7 +453,9 @@ dependencies = [
 name = "rtsk-sim"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "rtsk-core",
+ "serde_json",
 ]
 
 [[package]]

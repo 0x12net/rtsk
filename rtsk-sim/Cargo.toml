@@ -7,3 +7,5 @@ license.workspace = true
 
 [dependencies]
 rtsk-core.workspace = true
+ed25519-dalek.workspace = true
+serde_json.workspace = true

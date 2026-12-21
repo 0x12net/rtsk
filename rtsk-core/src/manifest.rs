@@ -1,8 +1,11 @@
-//! Root-signed membership and P4 selectors.
+//! Root-signed membership and the `accept_to` rules of remote writes (P4).
 use crate::{consts::*, id::*, record::*};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, net::SocketAddr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
@@ -74,6 +77,20 @@ impl Member {
             })
         })
     }
+}
+/// Whether the record topic `path` of `author` may reach applications: a
+/// request `_to/<target>/<p>` only while the `accept_to` of the target in
+/// `members` (the current manifest) allows the author for `p`; any other
+/// topic always. The sender refuses such a write early, the broker of
+/// every node checks it again on every delivery (P4).
+pub fn accepts(members: &BTreeMap<Id, Member>, author: Id, path: &str) -> bool {
+    let Some((to, p)) = target(path) else {
+        return !path.starts_with("_to/");
+    };
+    members
+        .get(&to)
+        .zip(members.get(&author))
+        .is_some_and(|(t, a)| t.allows(a, p))
 }
 impl Manifest {
     pub fn member(&self, a: Id) -> Option<&Member> {
@@ -159,7 +176,7 @@ impl Manifest {
             .iter()
             .filter_map(|s| unhex(s).ok())
             .find(|b| id(b) == r.author)
-            .ok_or("root")?;
+            .ok_or(Reason::Root)?;
         if r.path != "_manifest"
             || r.value().len() > MANIFEST_MAX
             || r.flags != 0
@@ -168,11 +185,11 @@ impl Manifest {
             || !r.props().is_empty()
             || !r.verify(&k)
         {
-            return Err("manifest");
+            return Err(Reason::Manifest);
         }
-        let m: Self = serde_json::from_slice(r.value()).map_err(|_| "manifest")?;
+        let m: Self = serde_json::from_slice(r.value()).map_err(|_| Reason::Manifest)?;
         if m.serial != r.seq || !m.root_keys.contains(&hex(&k)) || m.validate().is_err() {
-            return Err("manifest");
+            return Err(Reason::Manifest);
         }
         Ok(m)
     }
@@ -181,6 +198,48 @@ impl Manifest {
 mod tests {
     use super::*;
     proptest::proptest! {#[test]fn fuzz(s in ".{0,1000}"){if let Ok(m)=serde_json::from_str::<Manifest>(&s){let _=m.validate();}}}
+    /// A request reaches applications only while the target's current rule
+    /// allows its author for its path; other topics always do.
+    #[test]
+    fn accepts_follows_the_target_rule() {
+        let member = |i: u8, name: &str, rules: Vec<Rule>| {
+            let k = SigningKey::from_bytes(&[i; 32]);
+            let m = Member {
+                key: hex(k.verifying_key().as_bytes()),
+                name: name.into(),
+                tags: vec!["gw".into()],
+                addr: vec![],
+                accept_to: rules,
+            };
+            (m.id(), m)
+        };
+        let rule = |from: &str, path: &str| Rule {
+            from: vec![from.into()],
+            paths: vec![path.into()],
+        };
+        let (a, ma) = member(1, "a", vec![]);
+        let (b, mb) = member(2, "b", vec![rule("a", "cmd/#"), rule("tag:gw", "x/+")]);
+        let mut members: BTreeMap<_, _> = [(a, ma.clone()), (b, mb)].into();
+        let to = |p: &str| format!("_to/{}/{p}", hex(&b));
+        for (path, ok) in [
+            (to("cmd/run"), true),
+            (to("cmd"), true),
+            (to("x/y"), true),
+            (to("x/y/z"), false),
+            (to("other"), false),
+            (format!("_to/{}/cmd", hex(&a)), false),
+            (format!("_to/{}/cmd", hex(&[9; 16])), false),
+            ("_to/junk/cmd".into(), false),
+            ("cmd/run".into(), true),
+            ("_node".into(), true),
+        ] {
+            assert_eq!(accepts(&members, a, &path), ok, "{path}");
+        }
+        // An author outside the manifest, and a rule removed by a new one.
+        assert!(!accepts(&members, [9; 16], &to("cmd")));
+        members.get_mut(&b).unwrap().accept_to.clear();
+        assert!(!accepts(&members, a, &to("cmd")));
+    }
     #[test]
     fn names() {
         assert!(valid_name("a-9"));

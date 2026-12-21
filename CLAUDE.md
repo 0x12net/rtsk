@@ -31,8 +31,8 @@ only. Also follow `CLAUDE.local.md` if present.
   enforces it. The owner's Russian copy of `docs/` lives in `.local/docs/`
   (git-ignored): keep it in step when `docs/` changes.
 - **Tests with every task**: unit tests always; simulator heavy tests and
-  stand runs where the task's check names them. A fixed bug gets a
-  regression test.
+  stand scenarios where the task's check names them, written in the task
+  and run only when the block closes. A fixed bug gets a regression test.
 - **Dependencies:** add a crate only when a task needs it, in
   `[workspace.dependencies]`, and name it in the commit body.
 - **Never** commit node keys, root keys, invites or signed manifests; never
@@ -52,6 +52,7 @@ rtsk-node/   the product, binary `rtsk`: I/O, config, keys, invites,
              admin commands, log, CLI
 rtsk-bench/  load and acceptance criteria on the stand
 stand/       stand in Linux namespaces (Python); stand/README.md
+fuzz/        cargo-fuzz targets, own workspace; scripts/fuzz.sh, by hand
 docs/        requirements, protocol, MQTT
 PLAN.md      open block and backlog (the only task list)
 DEFECTS.md   known bugs
@@ -64,8 +65,9 @@ scripts/     check.sh, status.sh, lint.py, git-hooks/
 - Inner loop: `cargo test -p <crate>`; one test: `cargo test -p <crate> <name>`.
 - `scripts/check.sh --quick`: fmt, tests, lint. Inner loop, end of a task.
 - `scripts/check.sh`: + clippy `-D warnings`. Before each commit.
-- `scripts/check.sh --heavy`: + heavy simulator tests. Before closing a
-  block that changes the core or the simulator.
+- `scripts/check.sh --heavy`: + heavy simulator tests. Only when closing a
+  block, together with the stand scenarios the block names; never inside a
+  task.
 - `scripts/status.sh`: branch, plan, defects, ideas, worktrees.
 - One-time setup: `git config core.hooksPath scripts/git-hooks`.
 - `CARGO_INCREMENTAL=0` keeps `target/` small (`check.sh` sets it).

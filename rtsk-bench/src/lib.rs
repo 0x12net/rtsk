@@ -63,9 +63,6 @@ impl Client {
         Ok(s)
     }
     pub fn publish(&mut self, topic: &str, value: &[u8]) -> io::Result<()> {
-        self.publish_expect(topic, value, 0)
-    }
-    pub fn publish_expect(&mut self, topic: &str, value: &[u8], code: u8) -> io::Result<()> {
         let mut data = Vec::new();
         string(&mut data, topic);
         data.extend([0, 1, 0]);
@@ -74,7 +71,7 @@ impl Client {
         let (h, response) = self.read()?;
         if h != 64
             || !response.starts_with(&[0, 1])
-            || response.get(2).copied().unwrap_or(0) != code
+            || response.get(2).is_some_and(|code| *code != 0)
         {
             return Err(io::Error::other(format!("PUBACK {response:?}")));
         }

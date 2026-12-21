@@ -47,7 +47,7 @@ why, keep the entry so it is not proposed again).
   rewritten in place; C8 returns to acceptance; `plain_network` removed;
   became block 11.
 
-## IDEA-02 [ ] Acknowledge manifest fragments before clearing peers (2026-12-20)
+## IDEA-02 [-] Acknowledge manifest fragments before clearing peers (2026-12-20)
 - problem: when a fragmented manifest removes members or excludes the own
   node, the peer state is cleared on receipt of the last fragment, so the
   ACKs owed for its earlier fragments are never sent and the sender retries
@@ -55,7 +55,8 @@ why, keep the entry so it is not proposed again).
 - idea: flush pending ACKs for the sender before clearing peer state on a
   manifest change; PROTOCOL.md Delivery.
 - cost / risk: small; no wire change; only fewer retries after removal.
-- decision:
+- decision: owner, 2026-12-20: superseded; a removed node gets no
+  delivery and an excluded node stops (block 12.7).
 
 ## IDEA-03 [ ] Less anti-entropy traffic at steady pilot load (2026-12-20)
 - problem: with nothing missing, only in flight, repair still runs: in
@@ -78,7 +79,7 @@ why, keep the entry so it is not proposed again).
 - cost / risk: small, stand only.
 - decision:
 
-## IDEA-05 [ ] Freshness challenge for peers without saved replay state (2026-12-20)
+## IDEA-05 [+] Freshness challenge for peers without saved replay state (2026-12-20)
 - problem: a node with no saved epoch and counter for a member (lost data
   directory with a surviving key, fresh rejoin, snapshot taken before the
   member was heard) cannot tell a captured old datagram of that member
@@ -92,4 +93,63 @@ why, keep the entry so it is not proposed again).
   PROTOCOL.md Datagram authentication.
 - cost / risk: one round trip on first contact, a new message type, a
   nonce event from the host into the core.
+- decision: owner, 2026-12-20: a session handshake replaces epochs and
+  saved replay state; became block 12.8 and 12.9.
+
+## IDEA-06 [-] Invites without the node's secret key (2026-12-20)
+- problem: an invite may carry the node's seed, so it needs scrypt and
+  XChaCha20-Poly1305, and node secrets pass through the issuer
+  (rtsk-node/src/invite.rs; simplification audit).
+- idea: the node generates its key and gives the issuer its public key;
+  the invite then holds no secret and only the root keys need an
+  authenticity check.
+- cost / risk: changes enrollment and the invite format.
+- decision: owner, 2026-12-20: rejected; invites stay as they are.
+
+## IDEA-07 [ ] Upgrade policy before the first release (2026-12-20)
+- problem: a node refuses every datagram whose PROTO differs from its own
+  (`Msg::parse`, rtsk-core/src/wire.rs), so a network upgrades only all
+  at once; each wire change of v1 so far was made in place because there
+  was no release.
+- idea: decide before the first release: a) the whole network upgrades at
+  once and PROTO stays a hard check; b) a node speaks versions N and N-1,
+  sends the lower of both sides' versions and drops N-1 one release later.
+  Recommend deciding now, implementing b only if a rolling upgrade of
+  devices is required; PROTOCOL.md UDP, README.md upgrade section.
+- cost / risk: a: none. b: two encoders and parsers per change, a version
+  field in the handshake.
 - decision:
+
+## IDEA-08 [-] Remove `_node` entirely (2026-12-20)
+- problem: after block 12 `_node` holds only addresses, version and manifest serial; routes already come from authenticated sources and manifest entries.
+- idea: drop the status record, RESERVE_TOPICS, NODE_* limits and routes from statuses.
+- cost / risk: wire or behavior change.
+- decision: owner, 2026-12-20: rejected; `_node` is needed.
+
+## IDEA-09 [-] One UDP listen socket (2026-12-20)
+- problem: several `listen` entries need source selection per datagram (rtsk-node/src/runtime.rs `send`, `route_source`).
+- idea: one dual-stack listen address.
+- cost / risk: wire or behavior change.
+- decision: owner, 2026-12-20: rejected; several listeners stay.
+
+## IDEA-10 [-] Exactly one record per REC (2026-12-20)
+- problem: REC carries one or more records but the sender always puts one (rtsk-core/src/peer.rs `poll`).
+- idea: REC body with exactly one record.
+- cost / risk: wire or behavior change.
+- decision: owner, 2026-12-20: rejected; the format stays.
+
+## IDEA-11 [-] SUMFULL through the reliable queue (2026-12-20)
+- problem: SUMFULL pages need `Pages` and the rule on omitted authors (rtsk-core/src/node.rs).
+- idea: send SUMFULL numbered and split by FRAG like a record.
+- cost / risk: wire or behavior change.
+- decision: owner, 2026-12-20: rejected; pages stay.
+
+## IDEA-12 [ ] Re-cut queued datagrams when a route MTU shrinks (2026-12-21)
+- problem: a datagram numbered before the route MTU drops keeps its size and
+  is lost on every retry; the peer goes down after RETRIES (about 12 s) and
+  only the new session queues the pushes again (task 12.11, PROTOCOL.md
+  Delivery limit)
+- idea: on a lower `route_mtu`, re-cut queued but unsent jobs at the new
+  size, and end the session at once when a numbered datagram in flight no
+  longer fits, instead of waiting for RETRIES
+- cost / risk: small, core only; no wire change

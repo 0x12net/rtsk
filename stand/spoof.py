@@ -17,23 +17,32 @@ import time
 
 PORT = 7400
 PROTO = 1
-PREFIX = 30   # proto, type, sender, epoch, counter
+PREFIX = 30   # proto, type, sender, session tag, counter
 MAC = 16
-HELLO = 8
-KINDS = {1: "REC", 2: "FRAG", 3: "ACK", 4: "SUM", 5: "SUMFULL", 6: "WANT", 7: "DONE", 8: "HELLO"}
+INIT, RESP, CONF = 8, 9, 10
+HANDSHAKE = 78  # INIT, RESP and CONF
+KINDS = {1: "REC", 2: "FRAG", 3: "ACK", 4: "SUM", 5: "SUMFULL", 6: "WANT", 7: "DONE",
+         8: "INIT", 9: "RESP", 10: "CONF"}
 PACKET_OUTGOING = 4
 
 
-def header(kind, sender, epoch, counter, proto=PROTO):
-    return bytes([proto, kind]) + sender + epoch.to_bytes(4, "big") + counter.to_bytes(8, "big")
+def header(kind, sender, tag, counter, proto=PROTO):
+    return bytes([proto, kind]) + sender + tag + counter.to_bytes(8, "big")
 
 
-def forged(kind, sender, body, epoch=2**32 - 1, counter=2**63, proto=PROTO):
-    """A datagram from `sender` with a random MAC: a higher epoch and a far
-    counter, so that it would reset pair state if it were accepted."""
-    if kind == HELLO:
-        return header(kind, sender, epoch, 0, proto) + body
-    return header(kind, sender, epoch, counter, proto) + body + os.urandom(MAC)
+def forged(kind, sender, body, tag=None, counter=2**63, proto=PROTO):
+    """A datagram from `sender` with a random MAC (none for INIT), in the
+    session `tag` (random if None) with a far counter; INIT and RESP carry
+    tag and counter zero."""
+    if kind in (INIT, RESP):
+        tail = b"" if kind == INIT else os.urandom(MAC)
+        return header(kind, sender, bytes(4), 0, proto) + body + tail
+    return header(kind, sender, tag or os.urandom(4), counter, proto) + body + os.urandom(MAC)
+
+
+def init(sender):
+    """A well-formed INIT: a member answers it with a RESP to its source."""
+    return forged(INIT, sender, os.urandom(16) + bytes(32))
 
 
 def bodies(record, authors):
@@ -48,16 +57,18 @@ def bodies(record, authors):
         5: bytes([0, 1]) + b"".join(a + big.to_bytes(8, "big") for a in authors),
         6: struct.pack("!I", 1) + authors[0] + bytes(8),
         7: struct.pack("!II", 1, 1) + authors[0] + bytes(8) + big.to_bytes(8, "big"),
-        8: bytes(40),                         # a HELLO must be empty
+        8: os.urandom(16) + b"\1" + bytes(31),  # an INIT ends with 32 zero bytes
+        9: os.urandom(32),                    # RESP for a nonce no series holds
+        10: os.urandom(32),                   # CONF with a wrong responder nonce
     }
 
 
 def head(datagram):
-    """(proto, kind, sender, epoch, counter) of a datagram, None if shorter."""
+    """(proto, kind, sender, tag, counter) of a datagram, None if shorter."""
     if len(datagram) < PREFIX:
         return None
-    return (datagram[0], datagram[1], datagram[2:18],
-            int.from_bytes(datagram[18:22], "big"), int.from_bytes(datagram[22:30], "big"))
+    return (datagram[0], datagram[1], datagram[2:18], datagram[18:22],
+            int.from_bytes(datagram[22:30], "big"))
 
 
 def records(datagram):
@@ -75,9 +86,11 @@ def records(datagram):
     return found
 
 
-def expected(datagram, members, replayed=False):
+def expected(datagram, members, current=False, replayed=False):
     """The drop reason a member must count for a forged or replayed datagram,
-    in the order of the receiver's checks: version, type, sender, MAC, replay."""
+    in the order of the receiver's checks, None for an INIT it answers.
+    `current` says the tag is that of the receiver's current session with
+    the sender."""
     h = head(datagram)
     if not datagram:
         return "format"
@@ -85,41 +98,69 @@ def expected(datagram, members, replayed=False):
         return "version"
     if h is None:
         return "format"
-    _, kind, sender, _, counter = h
-    if kind == HELLO:
-        return "format" if counter or len(datagram) > PREFIX else (
-            None if sender in members else "member")
-    if not 1 <= kind < HELLO:
+    _, kind, sender, tag, counter = h
+    if kind in (INIT, RESP, CONF):
+        ok = len(datagram) == HANDSHAKE and (
+            counter > 0 if kind == CONF else tag == bytes(4) and counter == 0)
+        if not ok or kind == INIT and any(datagram[PREFIX + 16:]):
+            return "format"
+    elif not 1 <= kind < INIT or len(datagram) < PREFIX + MAC or counter == 0:
         return "format"
     if sender not in members:
         return "member"
-    if len(datagram) < PREFIX + MAC:
-        return "format"
+    if kind == INIT:
+        return None
+    # A RESP names no open series; a CONF of another tag names a responder
+    # nonce the receiver does not give now.
+    if kind == RESP or kind == CONF and not current:
+        return "replay"
+    if not current:
+        return "session"
     return "replay" if replayed else "mac"
 
 
-def plan(captured, ip, member, targets, evil, sources=4):
-    """Packets of one attack round and the drop counts they must cause per
-    target. `ip` and `member` map node numbers to addresses and IDs,
-    `captured` holds datagrams between members. Each target gets from the
-    addresses of up to `sources` other members a forgery of every type under
-    the member's ID with a wrong MAC, a wrong version and a truncated header;
-    from the attacker's address every type under an unknown ID; and every
-    captured datagram addressed to it, from its original source and from
-    the attacker."""
+def plan(captured, ip, member, targets, evil, sources=4, restarted=()):
+    """Packets of one attack round, the drop counts they must cause per node
+    and the number of RESPs they draw to the attacker. `ip` and `member` map
+    node numbers to addresses and IDs, `captured` holds datagrams between
+    members, `restarted` the nodes restarted since the capture, whose
+    sessions are new. Each target gets from the addresses of up to `sources`
+    other members a forgery of every type under the member's ID, in a
+    random session and in the captured one, a wrong version, a truncated
+    header and an INIT; from the attacker's address every type under an
+    unknown ID and an INIT under a member's ID; and every captured datagram
+    addressed to it, from its original source and from the attacker. An
+    INIT is answered with a RESP to its source: a member drops it as
+    `replay`, the attacker counts it."""
     known = set(member.values())
     node = {a: i for i, a in ip.items()}
-    # A HELLO is not authenticated: replaying one is forging it.
-    captured = [p for p in captured if (head(bytes.fromhex(p["data"])) or (0, HELLO))[1] != HELLO]
     recs = [(node[p["src"]], r) for p in captured for r in records(bytes.fromhex(p["data"]))]
     if not recs:
         raise RuntimeError("no REC datagram captured")
-    packets, expect = [], {t: {} for t in targets}
+    # The tag of each captured session; a restarted node has new ones.
+    tags = {}
+    for p in captured:
+        h = head(bytes.fromhex(p["data"]))
+        if h and (1 <= h[1] < INIT or h[1] == CONF):
+            tags[frozenset((node[p["src"]], node[p["dst"]]))] = h[3]
+    packets, expect, replies = [], {i: {} for i in ip}, 0
 
-    def add(src, t, data, replayed=False):
+    def count(i, reason):
+        expect[i][reason] = expect[i].get(reason, 0) + 1
+
+    def add(src, t, data, current=False, replayed=False):
+        nonlocal replies
         packets.append(packet(src, ip[t], data))
-        reason = expected(data, known, replayed)
-        expect[t][reason] = expect[t].get(reason, 0) + 1
+        reason = expected(data, known, current, replayed)
+        if reason:
+            count(t, reason)
+        elif src in node:
+            count(node[src], "replay")
+        else:
+            replies += 1
+
+    def live(s, t):
+        return not {s, t} & set(restarted)
 
     for t in targets:
         others = [s for s in sorted(ip) if s != t]
@@ -128,18 +169,23 @@ def plan(captured, ip, member, targets, evil, sources=4):
             rec = next((r for a, r in recs if a != s), None) or recs[0][1]
             for kind, body in bodies(rec, [member[x] for x in sorted(member)]).items():
                 add(ip[s], t, forged(kind, member[s], body))
+                tag = tags.get(frozenset((s, t)))
+                if tag and kind < INIT:
+                    add(ip[s], t, forged(kind, member[s], body, tag), current=live(s, t))
             add(ip[s], t, forged(4, member[s], os.urandom(16), proto=PROTO + 1))
-            add(ip[s], t, header(4, member[s], 1, 1)[:20])
+            add(ip[s], t, header(4, member[s], bytes(4), 1)[:20])
+            add(ip[s], t, init(member[s]))
         stranger = os.urandom(16)
         for kind, body in bodies(recs[0][1], [stranger]).items():
             add(evil, t, forged(kind, stranger, body))
-        add(evil, t, forged(HELLO, stranger, b""))
+        add(evil, t, init(stranger))
+        add(evil, t, init(member[others[0]]))
     for p in captured:
-        t = node[p["dst"]]
-        if t in expect:
+        t, s = node[p["dst"]], node[p["src"]]
+        if t in targets:
             for src in (p["src"], evil):
-                add(src, t, bytes.fromhex(p["data"]), replayed=True)
-    return packets, expect
+                add(src, t, bytes.fromhex(p["data"]), current=live(s, t), replayed=True)
+    return packets, expect, replies
 
 
 def checksum(data):
@@ -224,7 +270,8 @@ def listen(out, addr):
             ip = ip_frame(frame) if where[2] != PACKET_OUTGOING else None
             if ip and ip[3] == addr:
                 f.write(json.dumps(dict(src=ip[0], proto=ip[1], sport=ip[2], dport=ip[4],
-                                        size=len(ip[5]), t=time.time())) + "\n")
+                                        size=len(ip[5]), kind=ip[5][1] if len(ip[5]) > 1 else None,
+                                        t=time.time())) + "\n")
                 f.flush()
 
 

@@ -5,6 +5,7 @@ mod invite;
 mod keys;
 mod mqtt;
 mod runtime;
+mod trust;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rtsk_core::id::{hex, id};
 use std::{
@@ -147,7 +148,13 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
-            ExitCode::from(if e == USAGE { 2 } else { 1 })
+            ExitCode::from(if e == USAGE {
+                2
+            } else if e == runtime::EXCLUDED {
+                3
+            } else {
+                1
+            })
         }
     }
 }

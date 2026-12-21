@@ -16,6 +16,20 @@ Format:
 
 ---
 
+## D-21 [x] node: a backward step of the system clock delays MQTT will delivery and session expiry
+- found: 2026-12-20, review of task 12.4 | repro: connect a client with a will delay or session expiry, step the system clock back one hour; `rtsk-node/src/mqtt.rs` `now()` is wall-clock seconds and drives the will `due` and session `until` in `rtsk-mqtt/src/broker.rs`
+- expected / actual: the will is sent and the session expires after their intervals / both are delayed by the size of the step (the D-19 class in the MQTT layer); message expiry tied to record `expires` must stay on Unix time
+- fix: commit `fix: MQTT timers on the monotonic clock (D-21)`, rtsk-mqtt `timers_ignore_wall_clock_steps`
+
+## D-20 [ ] core: a deleted record comes back when repair of its author runs after the tombstone expired
+- found: 2026-12-20, task 12.4 | repro: heavy test `expired_tombstone_after_author_loses_snapshot` with 1 s instead of 2*SUM_PERIOD before the clock step
+- expected / actual: a deleted record does not come back / node 1's mark for A stays below A's tombstone; its repair of A runs only after the tombstone expired and was collected everywhere, A's DONE is refused as `unverified`, the mark stays 0 until A writes again, and node 1 accepts the deleted record from node 2 restored from an old snapshot
+
+## D-19 [x] core: a backward step of the system clock stalls every protocol timer
+- found: 2026-12-20, audit | repro: run a node, step the system clock back by one hour (an RTC ahead of NTP at boot); `Node::tick` and `Node::udp` get Unix milliseconds from `SystemTime` (rtsk-node/src/runtime.rs `now`)
+- expected / actual: Retries, SUM rounds, status publication, WANT timeouts and ACK delays keep their periods. The core uses the same wall clock for timers and record lifetimes: `sum_due`, `node_due` and `gc_due` lie an hour ahead, `Peer::poll` sees `now - f.time` saturate to zero and retransmits nothing, so delivery and repair stop until the clock catches up.
+- fix: task 12.4, `timers_ignore_wall_clock_steps`, simulator `wall_clock_steps`
+
 ## D-18 [x] core: datagrams sent before a peer's new epoch is seen collide with the IDs that follow it
 - found: 2026-12-20, task 11.6 | repro: A pushes to B; B restarts (new epoch, fresh receive state for A); A's datagrams with old IDs k.. sent before B's first new datagram reaches A land in B's window; A then sees the new epoch, resets the pair and numbers from one again (test readmission_clears_an_epoch_ahead_of_the_clock shows it)
 - expected / actual: Every record A sends after the reset reaches B. B takes A's new IDs up to k again as duplicates: it acknowledges them without processing, A counts them delivered, and the records arrive only by repair; a DONE of a repair stream whose RECs were eaten is refused, and that offer waits for a newer signed record of the author, so healing can take minutes.
@@ -100,6 +114,6 @@ Format:
 - Closed by owner decision. MIPS and ARMv7 are outside the supported platform set.
 
 ## D-02 [-] node: full database exceeds the provisional 64 MiB budget
-- found: 2026-12-20, task 8.1 | repro: full_snapshot in rtsk-node/tests/footprint.rs
-- expected / actual: Device-budget qualification was removed from acceptance. A 120 MiB base needs 129192 KiB RSS and 129440 KiB peak with streaming snapshot reads on the test host, excluding the overlay.
-- constrained trial: completed with the overlay and paging, peak sampled swap 123.66 MiB in the paired 64 MiB trial. See docs/VALIDATION.md for CPU and memory figures.
+- found: 2026-12-20, task 8.1 | repro: a 120 MiB base on the test host
+- expected / actual: within 64 MiB / 129192 KiB RSS with streaming snapshot reads
+- won't fix: device-budget qualification is not part of acceptance (C7 is dropped)

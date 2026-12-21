@@ -1,6 +1,6 @@
 # Application interface
 
-Use MQTT 5.0 over TCP or binary WebSocket at /mqtt (subprotocol mqtt). Level 4 receives CONNACK 0x01 and disconnect. Keep both ports private. Credentials travel in clear text. Authenticate every connection with username and password. Empty user lists deny everyone. Use unique nonempty names and Argon2id PHC hashes. Limit concurrent checks to four outside the core and check an equivalent hash for unknown users. After a failed login, refuse logins from that client address with 0x86 for 1 s, doubling up to 30 s, before checking the password. A successful login or 300 s without failures resets the pause. Close a refused connection at once. Local clients share the loopback address, so one client with a wrong password also delays the others. Allow 10 s through CONNECT including handshake, 60 s for stalled writes and 1.5 keepalive intervals of inactivity.
+Use MQTT 5.0 over TCP or binary WebSocket at /mqtt (subprotocol mqtt). Level 4 receives CONNACK 0x01 and disconnect. Keep both ports private. Credentials travel in clear text. Authenticate every connection with username and password. Empty user lists deny everyone. Use unique nonempty names and Argon2id PHC hashes with memory cost up to 64 MiB; the settings refuse a larger one. Limit concurrent checks to four outside the core and check an equivalent hash for unknown users. After a failed login, refuse logins from that client address with 0x86 for 1 s, doubling up to 30 s, before checking the password. A successful login or 300 s without failures resets the pause. Close a refused connection at once. Local clients share the loopback address, so one client with a wrong password also delays the others. Allow 10 s through CONNECT including handshake, 60 s for stalled writes and 1.5 keepalive intervals of inactivity.
 
 Sessions are in memory per user and client ID. A new connection for the same pair replaces the old one. Honor Clean Start, Session Expiry, Receive Maximum, Maximum Packet Size, Topic Alias, Subscription Identifier, No Local, Retain As Published and Retain Handling. Will delivery is local. Shared subscriptions and enhanced authentication are unavailable.
 
@@ -8,13 +8,13 @@ Sessions are in memory per user and client ID. A new connection for the same pai
 
 Use `<node_id or name>/<path>` without a leading slash. Resolve manifest names when subscribing and again after each manifest change. Deliver using the ID even for name filters. Clients with local topic matching should subscribe by ID. See [path syntax](REQUIREMENTS.md#records-and-lifetime).
 
-Each user may have publish and subscribe lists. An omitted list grants everything, an empty one grants nothing. Use `{self}` for the local ID, + for one level and terminal # for zero or more. Service paths require an explicit first path level. Check publishing rights before converting remote targets into [P4](REQUIREMENTS.md#remote-writes-p4). A subscription must intersect a permitted filter. Check every outgoing value including retained and resumed delivery against current rights.
+Each user may have publish and subscribe lists. An omitted list grants everything, an empty one grants nothing. Use `{self}` for the local ID, + for one level and terminal # for zero or more. Service paths require an explicit first path level. Check publishing rights before converting remote targets into [P4](REQUIREMENTS.md#remote-writes-p4) requests. A publication to `<B>/<path>` with B another member becomes the own request `_to/<B>/<path>`; it gets 0x87 unless B's `accept_to` allows this node for that path. Requests are service paths: a subscriber names them explicitly, for example `+/_to/{self}/cmd/#` in a rights list and `+/_to/<own id>/cmd/#` as a filter, and receives `<sender id>/_to/<target id>/<path>`. A subscription must intersect a permitted filter. Check every outgoing value including retained and resumed delivery against current rights and, for a request, against the target's current `accept_to`.
 
 ## Delivery
 
 Accept QoS 0, 1 and 2 and deliver at most QoS 1. A successful publish acknowledges local acceptance only. Subscribers receive saved changes immediately. Each topic stores its latest value. Retained live values also reach new subscribers. An empty retained publication deletes a value. Message Expiry Interval determines lifetime up to 30 days, default three days. Send remaining seconds on delivery.
 
-Maximum Packet Size is 1 MiB + 1 KiB + 64 KiB. Publish failures include 0x87 (ACL denial or excluded node), 0x90 (invalid or service topic), 0x95 (value above 1 MiB or encoded properties above 1 KiB) and 0x97 (quota).
+Maximum Packet Size is 1 MiB + 1 KiB + 64 KiB. Publish failures include 0x87 (ACL denial, a target that is not a member, or a remote target whose `accept_to` does not allow the write), 0x90 (invalid or service topic), 0x95 (value above 1 MiB or encoded properties above 1 KiB) and 0x97 (quota).
 
 | Record TLV | Property |
 |---|---|
@@ -23,13 +23,12 @@ Maximum Packet Size is 1 MiB + 1 KiB + 64 KiB. Publish failures include 0x87 (AC
 | 3 | Response Topic |
 | 4 | Correlation Data |
 | 5 | User Property string pair, repeatable |
-| 6 | P4 source, 16-byte author and 8-byte request sequence, delivered as User Property `rtsk-source` with value `<node_id>:<seq>` |
 
-A remote publication has 997 bytes of encoded properties available. The target needs the remaining 27 bytes for the source TLV. The sender rejects larger remote properties with 0x95. Local publications retain the full 1024 bytes. A zero Message Expiry Interval acknowledges immediate expiry without storing a new value or consuming a sequence number. An empty retained publication still deletes the topic.
+Local and remote publications have the same 1024 bytes of encoded properties. A zero Message Expiry Interval acknowledges immediate expiry without storing a new value or consuming a sequence number. An empty retained publication still deletes the topic.
 
 ## Session details
 
-A Will is restricted to the local namespace. Schedule it for the earlier of Will Delay and Session Expiry. A resumed session cancels the pending Will. Wills use a separate local cache of 256 topics. Signed retained values take precedence during replay. Record type 5 encodes two UTF-8 strings, each preceded by its two-byte length. The property name `rtsk-source` is reserved for the broker. A publication that carries it gets 0x90, and such a Will is discarded.
+A Will is restricted to the local namespace. Schedule it for the earlier of Will Delay and Session Expiry. A resumed session cancels the pending Will. Wills use a separate local cache of 256 topics. Signed retained values take precedence during replay. Record type 5 encodes two UTF-8 strings, each preceded by its two-byte length.
 
 When Payload Format Indicator is 1, the broker validates UTF-8 for incoming publications and Wills. Invalid text gets 0x99. Binary payloads remain opaque. For common publication errors PUBACK and PUBREC include a short Reason String if Request Problem Information allows it and the response fits the client's packet limit.
 
@@ -52,8 +51,8 @@ Pending updates on the same topic can coalesce, even without RETAIN. Use desired
 
 Let A be a gateway and B a pump. Substitute their canonical node IDs. Restrict A's MQTT account to publishing requests and subscribing to replies. Give B's worker the opposite rights. On B allow A via `accept_to` only for `cmd/running`. Reserve the reply path for the worker.
 
-1. A subscribes to `B/reply/A/running` before publishing JSON `true` to `B/cmd/running` with QoS 1, RETAIN off and Message Expiry Interval 10 seconds. Set Response Topic to `B/reply/A/running` and Correlation Data to a unique binary request ID. Keep one request outstanding per command topic.
-2. B's worker subscribes to `B/cmd/running`. Check the expected A in `rtsk-source` and require the exact reply path above. Deduplicate by sender and request ID across retries. After checking the actual pump state, publish the result, for example `{"running":true}`, with the same Correlation Data, RETAIN off and a short expiry. B owns the reply topic, so ordinary replication delivers the result without a reverse P4 grant.
+1. A subscribes to `B/reply/A/running` before publishing JSON `true` to `B/cmd/running` with QoS 1, RETAIN off and Message Expiry Interval 10 seconds. A's node signs it as A's request `_to/B/cmd/running`, or refuses it with 0x87 without the rule. Set Response Topic to `B/reply/A/running` and Correlation Data to a unique binary request ID. Keep one request outstanding per command topic.
+2. B's worker subscribes to `+/_to/B/cmd/#` and receives `A/_to/B/cmd/running`; the first level names the sender, and B's broker delivers it only while the rule allows A. Require the exact reply path above for that sender. Deduplicate by sender and request ID across retries. After checking the actual pump state, publish the result, for example `{"running":true}`, with the same Correlation Data, RETAIN off and a short expiry. B owns the reply topic, so ordinary replication delivers the result without a reverse P4 grant.
 3. A matches the reply topic and request ID. A timeout leaves the outcome unknown. Check current state before retrying with the same ID and enforce the original deadline.
 
 Applications implement this exchange. The broker does not execute commands or generate responses.

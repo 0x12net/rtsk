@@ -3,7 +3,7 @@ use rtsk_core::{
     consts::*,
     id::{Id, hex, id},
     manifest::Rule,
-    record::{Record, Write},
+    record::{Reason, Record, Write},
 };
 use rtsk_sim::{Action, Link, Sim, key, manifest, root};
 
@@ -81,7 +81,7 @@ fn c8_unknown_source() {
         (([10, 0, 0, 128], 7400).into(), s.id(2), [0; 32]),
         (s.addr(2), [42; 16], pair(2, 1)),
     ] {
-        s.udp(1, source, &msg.encode(sender, u32::MAX, 1, &k));
+        s.udp(1, source, &msg.encode(sender, [0xff; 4], 1, &k));
     }
     assert_eq!(s.node(1).snapshot(), snapshot);
 }
@@ -188,6 +188,10 @@ fn c4_restart() {
             // The simulator restores synchronously. C6 measures actual MQTT
             // delivery from process launch on the namespace stand.
             assert_eq!(s.obs.deliveries[&(0, first)], s.now)
+        } else {
+            // Without its seq file the node writes after its startup window.
+            assert!(s.publish(0, 0, "early", b"x", None).is_err());
+            s.run(1000);
         }
         let h = put(&mut s, 0, "latest", b"new");
         let deadline = s.now + 2 * SUM_PERIOD;
@@ -211,26 +215,46 @@ fn c4_restart() {
 fn c9_revoke_return() {
     let mut s = Sim::new(30, 99, link(0.05));
     s.logging = false;
+    s.run(START_WAIT + 100);
+    let old = put(&mut s, 29, "before", b"x");
     s.run(2000);
+    let snapshot = s.node(29).snapshot();
     let mut m = manifest(29);
     m.serial = 2;
-    s.act(Action::Load(0, m.sign(&root()).unwrap()));
+    let removal = m.sign(&root()).unwrap();
+    s.act(Action::Load(0, removal.clone()));
     s.run(10000);
-    for i in 0..30 {
+    for i in 0..29 {
         assert_eq!(s.node(i).db.manifest.serial, 2, "node {i}")
     }
-    assert!(s.publish(29, 29, "revoked", b"x", None).is_err());
-    put(&mut s, 0, "private", b"secret");
-    s.run(1000);
-    assert!(s.node(29).db.records.is_empty());
+    // The revoked member gets nothing and is isolated: it still writes on
+    // the old manifest, but nobody takes its records or sends it new ones.
+    assert_eq!(s.node(29).db.manifest.serial, 1);
+    let revoked = put(&mut s, 29, "revoked", b"x");
+    let private = put(&mut s, 0, "private", b"secret");
+    s.run(2 * SUM_PERIOD);
+    assert!(!s.obs.deliveries.contains_key(&(29, private)));
+    assert!((0..29).all(|i| !s.obs.deliveries.contains_key(&(i, revoked))));
+    // The operator loads the removal on it: it saves the manifest and stops.
+    s.act(Action::Load(29, removal));
+    assert!(!s.running(29));
+    // Readmission: a newer manifest names it again and `rtsk join` brings
+    // it to the node, which keeps its last snapshot.
     let mut m = manifest(30);
     m.serial = 3;
-    s.act(Action::Load(0, m.sign(&root()).unwrap()));
+    let back = m.sign(&root()).unwrap();
+    s.act(Action::Load(0, back.clone()));
+    s.run(10000);
+    s.join(29, back, &snapshot);
     s.run(2 * SUM_PERIOD);
     assert_eq!(
         s.node(29).db.get(s.id(0), "private").unwrap().value(),
         b"secret"
     );
+    assert!(s.obs.deliveries.contains_key(&(1, old)));
+    let again = put(&mut s, 29, "again", b"x");
+    s.run(10000);
+    assert!((0..29).all(|i| s.obs.deliveries.contains_key(&(i, again))));
 }
 
 #[test]
@@ -252,7 +276,7 @@ fn c11_offline_four_days() {
     for i in 0..3 {
         s.set_clock(i, 4 * 86400 * 1000)
     }
-    s.run(NODE_PERIOD + 1000);
+    s.run(61_000);
     s.restart(2, &snapshot, false);
     s.run(2 * SUM_PERIOD);
     for i in 0..3 {
@@ -358,12 +382,19 @@ fn offline_p4_and_rotation_during_partition() {
     });
     s.act(Action::Load(0, m.sign(&root()).unwrap()));
     s.run(1000);
+    // The senders refuse what the rule does not allow.
+    assert_eq!(s.publish(1, 2, "switch", b"on", None), Err(Reason::Acl));
+    assert_eq!(s.publish(0, 2, "other", b"on", None), Err(Reason::Acl));
     let snapshot = s.node(2).snapshot();
     s.stop(2);
     s.publish(0, 2, "switch", b"on", None).unwrap();
     s.restart(2, &snapshot, false);
     s.run(2 * SUM_PERIOD);
-    assert_eq!(s.node(2).db.get(s.id(2), "switch").unwrap().value(), b"on");
+    // The offline recipient gets the request as a record of its author,
+    // for its application to act on; it signs nothing itself.
+    let request = format!("_to/{}/switch", hex(&s.id(2)));
+    assert_eq!(s.node(2).db.get(s.id(0), &request).unwrap().value(), b"on");
+    assert!(s.node(2).db.get(s.id(2), "switch").is_none());
     s.partition(2, false);
     let new = key(253);
     m.root_keys.push(hex(new.verifying_key().as_bytes()));
@@ -454,11 +485,13 @@ fn expired_tombstone_after_author_loses_snapshot() {
     // before receiving the backed-up version from its live partner.
     s.restart(0, &[], false);
     s.publish(0, 0, "orphan", &[], None).unwrap();
-    s.run(1000);
+    // The live nodes repair the author before its tombstone expires; the
+    // clock step itself fires no timer (D-19).
+    s.run(2 * SUM_PERIOD);
     for i in 0..3 {
         s.set_clock(i, 4 * 86400 * 1000)
     }
-    s.run(NODE_PERIOD + 1000);
+    s.run(61_000);
     for i in 0..2 {
         assert!(s.node(i).db.get(s.id(0), "orphan").is_none())
     }
@@ -491,7 +524,8 @@ fn mixed_load_hour() {
         },
     );
     s.logging = false;
-    s.run(1000);
+    // Fresh nodes write once their startup window has closed.
+    s.run(START_WAIT + 100);
     let hours = std::env::var("RTSK_SIM_HOURS")
         .map(|v| v.parse::<u16>().unwrap())
         .unwrap_or(1);
@@ -565,10 +599,10 @@ fn restart_from_old_snapshot_does_not_bridge_a_lost_tail() {
 #[test]
 #[ignore]
 fn mixed_mtus_push_and_repair() {
-    // D-14: node 3 and its paths carry at most 576 bytes; the others 1200.
+    // The paths of node 3 carry at most 576 bytes, the others 1500; each
+    // node sends at the route MTU its host finds per address.
     let mut s = Sim::new(4, 77, link(0.));
     s.set_mtu(3, MTU_MIN);
-    s.restart(3, &[], true);
     s.run(START_WAIT + SUM_PERIOD + 1000);
     for i in 0..4 {
         put(&mut s, i, &format!("live/{i}"), &[i as u8; 1000]);
@@ -594,4 +628,113 @@ fn mixed_mtus_push_and_repair() {
         assert!(s.node(3).db.get(s.id(1), &format!("missed/{k}")).is_some());
     }
     assert!(s.converged());
+    // The route between nodes 1 and 2 shrinks while they run: a datagram
+    // above it fails as EMSGSIZE and the host probes again. Datagrams
+    // already numbered keep their size and are lost; the peer goes down,
+    // and the new session queues the pushes again at the new size.
+    s.links[1][2].mtu = 800;
+    s.links[2][1].mtu = 800;
+    for k in 0..3 {
+        put(&mut s, 1, &format!("shrunk/{k}"), &[k; 1400]);
+    }
+    converge(&mut s);
+    for j in 0..4 {
+        for k in 0..3 {
+            assert!(s.node(j).db.get(s.id(1), &format!("shrunk/{k}")).is_some());
+        }
+    }
+    assert!(s.converged());
+}
+
+/// D-19: the wall clocks stepped back an hour, then forward a day,
+/// move no protocol timer. Pushes with their retries and repair arrive on
+/// schedule, statuses with more than half of their lifetime left are not
+/// published again, a step past half of it publishes them, and the forward
+/// step expires records as before.
+#[test]
+fn wall_clock_steps() {
+    let mut s = Sim::new(5, 19, link(0.05));
+    // Fresh nodes write once their startup window has closed.
+    s.run(START_WAIT + 100);
+    let status = |s: &Sim| s.node(1).db.get(s.id(0), "_node").unwrap().seq;
+    for (round, steps) in [[-3_600_000; 5], [86_400_000; 5]].into_iter().enumerate() {
+        for (i, step) in steps.into_iter().enumerate() {
+            s.set_clock(i, step)
+        }
+        let before = status(&s);
+        if round == 0 {
+            s.publish(0, 0, "short", b"1", Some(3600)).unwrap();
+        }
+        let start = s.now;
+        let hashes: Vec<_> = (0..5)
+            .map(|i| put(&mut s, i, "x", &[round as u8]))
+            .collect();
+        s.run(6000);
+        for (i, h) in hashes.iter().enumerate() {
+            for j in 0..5 {
+                let at = s.obs.deliveries.get(&(j, *h));
+                assert!(at.is_some_and(|t| t - start <= 6000), "{round}: {i} to {j}");
+            }
+        }
+        s.run(120_000);
+        converge(&mut s);
+        assert_eq!(status(&s), before, "{round}: status republished");
+    }
+    let before = status(&s);
+    for i in 0..5 {
+        s.set_clock(i, 2 * 86_400_000)
+    }
+    s.run(1000);
+    assert!(status(&s) > before, "no status at half of its lifetime");
+    for i in 0..5 {
+        assert!(s.node(i).db.get(s.id(0), "short").is_none());
+        assert!(s.node(i).db.get(s.id(0), "x").is_some());
+    }
+}
+
+/// A node restarted with its clock a year behind the wall time in its
+/// snapshot signs nothing and keeps every record; peers' records it refuses
+/// as `future` raise no mark. Once the clock is corrected it writes again
+/// and repair brings what it refused.
+#[test]
+fn clock_behind_the_floor() {
+    let mut s = Sim::new(3, 23, link(0.05));
+    s.run(START_WAIT + 100);
+    put(&mut s, 2, "before", b"1");
+    converge(&mut s);
+    let snapshot = s.node(2).snapshot();
+    let year = 365 * 86_400_000;
+    s.set_clock(2, -year);
+    s.restart(2, &snapshot, false);
+    assert!(s.node(2).clock_behind(rtsk_core::node::Now {
+        mono: s.now,
+        unix: s.unix_ms(2) / 1000
+    }));
+    assert_eq!(
+        s.publish(2, 2, "x", b"1", None),
+        Err(rtsk_core::record::Reason::Clock)
+    );
+    let refused = put(&mut s, 0, "while-behind", b"1");
+    s.run(2 * SUM_PERIOD);
+    assert!(!s.obs.deliveries.contains_key(&(2, refused)));
+    assert!(s.node(2).db.get(s.id(2), "before").is_some());
+    assert!(s.node(2).db.mark(s.id(0)) < s.node(1).db.mark(s.id(0)));
+    let behind = s
+        .obs
+        .logs
+        .iter()
+        .filter(|l| l["node"] == 2 && l["event"] == "clock")
+        .count();
+    assert!(behind >= 2 * SUM_PERIOD as usize / GC_PERIOD as usize - 1);
+    let status = |s: &Sim| s.node(0).db.get(s.id(2), "_node").unwrap().seq;
+    let old_status = status(&s);
+    // The clock is corrected.
+    s.set_clock(2, 0);
+    s.run(100);
+    let own = put(&mut s, 2, "after", b"1");
+    converge(&mut s);
+    assert!(s.obs.deliveries.contains_key(&(2, refused)));
+    assert!(s.obs.deliveries.contains_key(&(0, own)));
+    // The status skipped while behind goes out at once.
+    assert!(status(&s) > old_status);
 }

@@ -60,9 +60,11 @@ For each task in order:
 2. Tests, then code. In the same commit: a changed decision or wire format
    updates the docs (owner's decision required); `.local/docs/` (Russian)
    follows `docs/`.
-3. `cargo test -p <crate>` in the loop, then `scripts/check.sh`, then the heavy
-   tests or stand scenarios the task's check names. Record numbers in the
-   commit body.
+3. `cargo test -p <crate>` in the loop, then `scripts/check.sh`. Heavy
+   simulator tests and stand scenarios the task's check names are written
+   or updated in the task but run only when the block closes (owner): no
+   `--heavy` and no stand runs inside a task. Record numbers in the commit
+   body.
 4. Review: start the `reviewer` agent for tasks that touch network input,
    crypto, the manifest, invites, the wire format, delivery or
    anti-entropy, ACL or the MQTT codec (skip for docs-only, comment-only and test-only tasks). Fix
@@ -82,9 +84,9 @@ Pick `model: opus` for core, protocol, crypto and delivery work;
 
 ## Close the block
 
-1. On `block/N`: check every acceptance item; `scripts/check.sh` (and `--heavy`
-   if the block changed the core or the simulator); the named stand
-   scenarios. `README.md` (operator guide) matches the behavior.
+1. On `block/N`: check every acceptance item; `scripts/check.sh --heavy`
+   and every stand scenario named by the block's tasks and acceptance;
+   failures are fixed on `block/N` before landing. `README.md` (operator guide) matches the behavior.
 2. Make sure every decision worth keeping is in the docs. Remove the block
    text from `PLAN.md` (leave "No block is open." under "Current"). Commit
    `plan: close block N`.

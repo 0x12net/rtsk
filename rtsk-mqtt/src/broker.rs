@@ -10,6 +10,11 @@ pub type Id = [u8; 16];
 pub type Names = Map<String, Id>;
 type Key = (Arc<str>, Arc<str>);
 type Topic = (Id, String);
+/// Whether a stored topic (author, path) may reach applications at all,
+/// asked on every delivery. The node answers from the current manifest:
+/// a request `_to/<target>/<path>` only while the `accept_to` of the
+/// target allows its author for that path (P4).
+pub type Gate = Box<dyn Fn(Id, &str) -> bool + Send>;
 #[derive(Clone, Default)]
 pub struct Rights {
     pub publish: Option<Vec<String>>,
@@ -30,7 +35,10 @@ pub fn valid(s: &str) -> bool {
     let ext = p.starts_with("_to/");
     p.len() <= if ext { 292 } else { 255 }
         && p.split('/').count() <= if ext { 18 } else { 16 }
-        && (path == "#" || p.split('/').all(|x| x == "+" || level(x)))
+        && (path == "#"
+            || (p.split('/').enumerate())
+                // `{self}` also names the target of requests in rights.
+                .all(|(i, x)| x == "+" || level(x) || ext && i == 1 && x == "{self}"))
 }
 fn level(x: &str) -> bool {
     !x.is_empty()
@@ -92,24 +100,23 @@ fn intersects(a: &str, b: &str, names: &Names) -> bool {
         }
     }
 }
-/// Whether stored properties carry a User Property named `rtsk-source`,
-/// which the broker reserves for the P4 source.
-fn reserved(mut tlv: &[u8]) -> bool {
-    const NAME: &[u8] = b"rtsk-source";
-    while let [ty, a, b, rest @ ..] = tlv {
-        let (v, next) = rest.split_at(usize::from(u16::from_be_bytes([*a, *b])).min(rest.len()));
-        if *ty == 5 && v.len() >= 2 + NAME.len() && v[..2] == [0, 11] && &v[2..13] == NAME {
-            return true;
-        }
-        tlv = next;
-    }
-    false
-}
 fn allowed(acl: &Option<Vec<String>>, t: &Topic, n: &Names) -> bool {
     acl.as_ref()
         .is_none_or(|list| list.iter().any(|f| matches(f, t, n)))
 }
+/// The host's clocks at an event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Now {
+    /// Milliseconds of a monotonic clock (CLOCK_BOOTTIME in the node): the
+    /// will delay and the session expiry, so a step of the system clock
+    /// moves neither.
+    pub mono: u64,
+    /// Unix seconds of the system clock: record lifetimes (`expires`) and
+    /// the Message Expiry Interval derived from them, nothing else.
+    pub unix: u64,
+}
 struct Will {
+    /// Monotonic milliseconds.
     due: u64,
     topic: Topic,
     record: Record,
@@ -122,6 +129,7 @@ struct Delivery {
 #[derive(Default)]
 struct Session {
     online: u64,
+    /// Monotonic milliseconds.
     until: u64,
     rights: Rights,
     subs: Map<String, (u8, Option<u32>)>,
@@ -241,6 +249,7 @@ pub struct Broker {
     sessions: Map<Key, Session>,
     index: Map<String, Set<(Key, String)>>,
     limit: usize,
+    gate: Gate,
 }
 impl Broker {
     pub fn new(own: Id, limit: usize) -> Self {
@@ -252,6 +261,34 @@ impl Broker {
             sessions: Map::new(),
             index: Map::new(),
             limit,
+            // Until the node sets the manifest's gate no request is delivered.
+            gate: Box::new(|_, p| !p.starts_with("_to/")),
+        }
+    }
+    /// Replace the delivery gate; it applies to everything not yet sent,
+    /// including retained replay and resumed QoS 1 retries. A stored
+    /// request the old gate refused and the new one allows is offered to
+    /// matching subscriptions now: it may have arrived before the manifest
+    /// that grants it.
+    pub fn gate(&mut self, gate: Gate) {
+        let old = std::mem::replace(&mut self.gate, gate);
+        for t in self.db.keys() {
+            if !t.1.starts_with("_to/") || old(t.0, &t.1) || !(self.gate)(t.0, &t.1) {
+                continue;
+            }
+            for s in self.sessions.values_mut() {
+                if s.subs.keys().any(|f| matches(f, t, &self.names))
+                    && allowed(&s.rights.subscribe, t, &self.names)
+                {
+                    s.dirty.insert(
+                        t.clone(),
+                        Delivery {
+                            replay: false,
+                            local: false,
+                        },
+                    );
+                }
+            }
         }
     }
     pub fn sessions(&self) -> usize {
@@ -335,19 +372,19 @@ impl Broker {
         c: &Connect,
         rights: Rights,
         token: u64,
-        now: u64,
+        now: Now,
     ) -> (Connection, bool) {
         let key: Key = (c.user.as_str().into(), c.id.as_str().into());
         self.tick(now);
         if c.clean
             && let Some(w) = self.sessions.get_mut(&key).and_then(|s| s.will.take())
         {
-            self.emit(w, now)
+            self.emit(w, now.unix)
         }
         let expired: Vec<_> = self
             .sessions
             .iter()
-            .filter(|(k, s)| (s.online == 0 && s.until <= now) || c.clean && **k == key)
+            .filter(|(k, s)| (s.online == 0 && s.until <= now.mono) || c.clean && **k == key)
             .map(|(k, _)| k.clone())
             .collect();
         for k in expired {
@@ -381,14 +418,14 @@ impl Broker {
             .is_some_and(|s| s.online == c.token)
     }
     /// Arm a node-local Will on unexpected loss. Expiry starts at publication.
-    pub fn will(&mut self, c: &Connection, p: Publish, ttl: u64, now: u64) -> Result<(), u8> {
+    pub fn will(&mut self, c: &Connection, p: Publish, ttl: u64, now: Now) -> Result<(), u8> {
         let topic = self.route(c, &p)?;
         if topic.0 != self.own {
             return Err(0x87);
         }
         let delay = p.props.delay.min(c.expiry);
         let w = Will {
-            due: now.saturating_add(delay.into()),
+            due: now.mono.saturating_add(u64::from(delay) * 1000),
             topic,
             record: Record {
                 retain: p.flags & 1 != 0 && !p.value.is_empty(),
@@ -399,17 +436,18 @@ impl Broker {
             },
         };
         if delay == 0 {
-            self.emit(w, now)
+            self.emit(w, now.unix)
         } else {
             self.sessions.get_mut(&c.key).unwrap().will = Some(w)
         }
         Ok(())
     }
-    fn emit(&mut self, mut w: Will, now: u64) {
+    /// `unix` starts the will's lifetime: it is a record lifetime.
+    fn emit(&mut self, mut w: Will, unix: u64) {
         if !self.names.values().any(|id| *id == self.own) {
             return;
         }
-        w.record.expires = now.saturating_add(w.record.expires);
+        w.record.expires = unix.saturating_add(w.record.expires);
         if self.local.len() >= 256
             && !self.local.contains_key(&w.topic)
             && let Some(k) = self
@@ -423,22 +461,22 @@ impl Broker {
         self.changed(&w.topic, &w.record, true);
         self.local.insert(w.topic, w.record);
     }
-    pub fn tick(&mut self, now: u64) -> bool {
-        self.local.retain(|_, v| v.expires > now);
+    pub fn tick(&mut self, now: Now) -> bool {
+        self.local.retain(|_, v| v.expires > now.unix);
         let mut due = vec![];
         for s in self.sessions.values_mut() {
-            if let Some(w) = s.will.take_if(|w| w.due <= now) {
+            if let Some(w) = s.will.take_if(|w| w.due <= now.mono) {
                 due.push(w)
             }
         }
         let wake = !due.is_empty();
         for w in due {
-            self.emit(w, now)
+            self.emit(w, now.unix)
         }
         let expired: Vec<_> = self
             .sessions
             .iter()
-            .filter(|(_, s)| s.online == 0 && s.until <= now)
+            .filter(|(_, s)| s.online == 0 && s.until <= now.mono)
             .map(|(k, _)| k.clone())
             .collect();
         for k in expired {
@@ -446,7 +484,7 @@ impl Broker {
         }
         wake
     }
-    pub fn close(&mut self, c: &Connection, now: u64) {
+    pub fn close(&mut self, c: &Connection, now: Now) {
         if !self.active(c) {
             return;
         }
@@ -456,7 +494,7 @@ impl Broker {
         }
         let s = self.sessions.get_mut(&c.key).unwrap();
         s.online = 0;
-        s.until = now.saturating_add(c.expiry.into());
+        s.until = now.mono.saturating_add(u64::from(c.expiry) * 1000);
         if self.sessions.len() > 256
             && let Some((k, _)) = self
                 .sessions
@@ -466,7 +504,7 @@ impl Broker {
         {
             let k = k.clone();
             if let Some(w) = self.sessions.get_mut(&k).and_then(|s| s.will.take()) {
-                self.emit(w, now)
+                self.emit(w, now.unix)
             }
             self.remove(&k)
         }
@@ -479,9 +517,6 @@ impl Broker {
             return Err(0x95);
         }
         p.check_payload()?;
-        if reserved(&p.props.tlv) {
-            return Err(0x90);
-        }
         let (a, path) = p.topic.split_once('/').ok_or(0x90)?;
         let target = resolve(a, &self.names).ok_or(0x90)?;
         if path.starts_with('_')
@@ -545,7 +580,7 @@ impl Broker {
         if f.starts_with("$share/") {
             return 0x9e;
         }
-        if f.starts_with("{self}/") || !valid(&f) {
+        if f.contains("{self}") || !valid(&f) {
             return 0x8f;
         }
         let total: usize = self.sessions.values().map(|s| s.subs.len()).sum();
@@ -631,11 +666,13 @@ impl Broker {
             _ => Err(0x82),
         }
     }
-    pub fn next(&mut self, c: &mut Connection, now: u64) -> Option<Vec<u8>> {
-        let mut out = self.outbound(c, now)?;
+    /// `unix`: Unix seconds, against record lifetimes.
+    pub fn next(&mut self, c: &mut Connection, unix: u64) -> Option<Vec<u8>> {
+        let mut out = self.outbound(c, unix)?;
         out.header.extend_from_slice(out.payload.as_ref().as_ref());
         Some(out.header)
     }
+    /// `now`: Unix seconds, against record lifetimes.
     pub fn outbound(&mut self, c: &mut Connection, now: u64) -> Option<Outbound> {
         if !self.active(c) {
             return None;
@@ -649,6 +686,7 @@ impl Broker {
         while let Some(p) = s.pending.get_mut(i) {
             if (p.expires == 0 || p.expires > now)
                 && allowed(&s.rights.subscribe, &p.topic, &self.names)
+                && (self.gate)(p.topic.0, &p.topic.1)
                 && let Some(out) = p.encode(c, now, true)
             {
                 p.sent = true;
@@ -668,6 +706,7 @@ impl Broker {
             if r.expires != 0 && r.expires <= now
                 || replay && !r.retain
                 || !allowed(&s.rights.subscribe, &t, &self.names)
+                || !(self.gate)(t.0, &t.1)
             {
                 continue;
             }
@@ -724,6 +763,14 @@ impl Broker {
         }
     }
 }
+/// Both clocks at `s` seconds.
+#[cfg(test)]
+fn at(s: u64) -> Now {
+    Now {
+        mono: s * 1000,
+        unix: s,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -746,7 +793,7 @@ mod tests {
         let mut b = Broker::new([1; 16], 2);
         b.names.insert("self".into(), [1; 16]);
         b.names.insert("gw".into(), [2; 16]);
-        let (c, _) = b.open(&connect("app"), Rights::default(), 1, 10);
+        let (c, _) = b.open(&connect("app"), Rights::default(), 1, at(10));
         (b, c)
     }
     fn record(origin: u64) -> Record {
@@ -770,14 +817,14 @@ mod tests {
     #[test]
     fn takeover_is_per_user() {
         let (mut b, c) = fixture();
-        let (_, present) = b.open(&connect("other"), Rights::default(), 2, 11);
+        let (_, present) = b.open(&connect("other"), Rights::default(), 2, at(11));
         assert!(!present && b.active(&c));
-        let (d, present) = b.open(&connect("app"), Rights::default(), 3, 12);
+        let (d, present) = b.open(&connect("app"), Rights::default(), 3, at(12));
         assert!(present && !b.active(&c));
-        b.close(&c, 15);
+        b.close(&c, at(15));
         assert!(b.active(&d));
-        b.close(&d, 16);
-        assert!(!b.open(&connect("app"), Rights::default(), 4, 36).1)
+        b.close(&d, at(16));
+        assert!(!b.open(&connect("app"), Rights::default(), 4, at(36)).1)
     }
     #[test]
     fn sub_options() {
@@ -805,6 +852,17 @@ mod tests {
         assert!(b.next(&mut c, 10).is_some())
     }
     #[test]
+    fn self_names_the_request_target_in_rights_only() {
+        assert!(valid("+/_to/{self}/cmd/#"));
+        assert!(!valid("+/cmd/{self}") && !valid("+/_to/x/{self}"));
+        let (mut b, c) = fixture();
+        assert_eq!(b.subscribe(&c, "+/_to/{self}/cmd/#".into(), 0, None), 0x8f);
+        let own = format!("+/_to/{}/cmd/#", hex(&[1; 16]));
+        let rights = Some(vec![own.clone()]);
+        b.sessions.get_mut(&c.key).unwrap().rights.subscribe = rights;
+        assert_eq!(b.subscribe(&c, own, 0, None), 0);
+    }
+    #[test]
     fn retained_acl() {
         let (mut b, mut c) = fixture();
         b.sessions.get_mut(&c.key).unwrap().rights.subscribe = Some(vec!["gw/temp/#".into()]);
@@ -823,7 +881,7 @@ mod tests {
         let (mut b, _) = fixture();
         let mut request = connect("another");
         request.props = properties(&[23, 0], &[23]).unwrap();
-        let (mut c, _) = b.open(&request, Rights::default(), 2, 10);
+        let (mut c, _) = b.open(&request, Rights::default(), 2, at(10));
         let mut p = publication("gw/valve");
         p.flags = 4;
         p.props.utf8 = true;
@@ -898,30 +956,60 @@ mod will_tests {
     fn will_delay_and_resume() {
         let mut b = Broker::new([1; 16], 16);
         b.names.insert("me".into(), [1; 16]);
-        let (c, _) = b.open(&conn(), Rights::default(), 1, 0);
-        b.will(&c, publish(), 60, 1).unwrap();
-        b.close(&c, 1);
-        assert!(!b.tick(10));
-        let (c, present) = b.open(&conn(), Rights::default(), 2, 10);
+        let (c, _) = b.open(&conn(), Rights::default(), 1, at(0));
+        b.will(&c, publish(), 60, at(1)).unwrap();
+        b.close(&c, at(1));
+        assert!(!b.tick(at(10)));
+        let (c, present) = b.open(&conn(), Rights::default(), 2, at(10));
         assert!(present);
-        assert!(!b.tick(12));
-        b.will(&c, publish(), 60, 13).unwrap();
-        b.close(&c, 13);
-        assert!(!b.tick(22));
-        assert!(b.tick(23));
+        assert!(!b.tick(at(12)));
+        b.will(&c, publish(), 60, at(13)).unwrap();
+        b.close(&c, at(13));
+        assert!(!b.tick(at(22)));
+        assert!(b.tick(at(23)));
         assert_eq!(b.local.len(), 1);
-        b.tick(83);
+        b.tick(at(83));
         assert!(b.local.is_empty());
+    }
+    /// D-21: a backward step of the wall clock by one hour moves neither the
+    /// will delay nor the session expiry; the will's lifetime stays on Unix
+    /// time.
+    #[test]
+    fn timers_ignore_wall_clock_steps() {
+        let mut b = Broker::new([1; 16], 16);
+        b.names.insert("me".into(), [1; 16]);
+        // Monotonic 0 s, Unix 10_000 s; the wall clock then steps back 3600 s.
+        let t = |mono: u64, unix: u64| Now {
+            mono: mono * 1000,
+            unix,
+        };
+        let (c, _) = b.open(&conn(), Rights::default(), 1, t(0, 10_000));
+        b.will(&c, publish(), 60, t(0, 10_000)).unwrap();
+        b.close(&c, t(0, 10_000));
+        assert!(!b.tick(t(9, 10_000 - 3600 + 9)));
+        assert!(b.tick(t(10, 10_000 - 3600 + 10)));
+        // The will lives 60 s of Unix time from its publication.
+        let expires = 10_000 - 3600 + 10 + 60;
+        assert_eq!(b.local.values().next().unwrap().expires, expires);
+        b.tick(t(11, expires));
+        assert!(b.local.is_empty());
+        // Session expiry of 10 s also runs on the monotonic clock.
+        let (c, _) = b.open(&conn(), Rights::default(), 2, t(20, 10_000));
+        b.close(&c, t(20, 10_000));
+        b.tick(t(29, 10_000 - 3600));
+        assert_eq!(b.sessions(), 1);
+        b.tick(t(30, 10_000 - 3600));
+        assert_eq!(b.sessions(), 0);
     }
     #[test]
     fn will_does_not_replace_signed_retained_value() {
         let mut b = Broker::new([1; 16], 16);
         b.names.insert("me".into(), [1; 16]);
         b.names.insert("other".into(), [2; 16]);
-        let (mut c, _) = b.open(&conn(), Rights::default(), 1, 0);
+        let (mut c, _) = b.open(&conn(), Rights::default(), 1, at(0));
         let mut foreign = publish();
         foreign.topic = "other/w".into();
-        assert_eq!(b.will(&c, foreign, 60, 1), Err(0x87));
+        assert_eq!(b.will(&c, foreign, 60, at(1)), Err(0x87));
         b.stored(
             ([1; 16], "w".into()),
             Record {
@@ -936,7 +1024,7 @@ mod will_tests {
         assert!(b.next(&mut c, 1).unwrap().ends_with(b"signed"));
         let mut p = publish();
         p.props.delay = 0;
-        b.will(&c, p, 60, 2).unwrap();
+        b.will(&c, p, 60, at(2)).unwrap();
         assert!(b.next(&mut c, 2).unwrap().ends_with(b"bye"));
         b.subscribe(&c, "#".into(), 0, None);
         assert!(b.next(&mut c, 3).unwrap().ends_with(b"signed"));
@@ -944,48 +1032,105 @@ mod will_tests {
 }
 
 #[cfg(test)]
-mod reserved_tests {
+mod gate_tests {
     use super::*;
-    fn user(name: &[u8]) -> Props {
-        let mut raw = vec![38];
-        field(&mut raw, name);
-        field(&mut raw, b"00000000000000000000000000000002:7");
-        properties(&raw, &[38]).unwrap()
-    }
-    #[test]
-    fn reserved_source_is_refused_in_wills_and_publications() {
-        let mut b = Broker::new([1; 16], 16);
-        b.names.insert("me".into(), [1; 16]);
-        let conn = |id: &str| Connect {
-            clean: true,
+    fn conn(id: &str) -> Connect {
+        Connect {
+            clean: false,
             user: "u".into(),
             id: id.into(),
             password: None,
             keep: 15,
-            props: Props::default(),
+            props: Props {
+                expiry: Some(60),
+                ..Default::default()
+            },
             will: None,
+        }
+    }
+    fn request(origin: u64, value: u8) -> Record {
+        Record {
+            retain: true,
+            value: Arc::new(vec![value]),
+            props: vec![],
+            expires: 100,
+            origin,
+        }
+    }
+    /// Requests to this node reach a subscriber only while the gate (the
+    /// target's current `accept_to`) allows them: live, in retained replay
+    /// and in resumed retries.
+    #[test]
+    fn requests_follow_the_gate() {
+        let own = [1; 16];
+        let mut b = Broker::new(own, 16);
+        b.names.insert("me".into(), own);
+        let path = format!("_to/{}/cmd/run", hex(&own));
+        let allowed = path.clone();
+        b.gate(Box::new(move |a, p| a == [2; 16] && p == allowed));
+        let gw = ([2; 16], path.clone());
+        let other = ([3; 16], path.clone());
+        b.stored(gw.clone(), request(0, 1));
+        b.stored(other.clone(), request(0, 2));
+        // A request topic is a service path: only an explicit filter.
+        let filter = format!("+/_to/{}/cmd/#", hex(&own));
+        let (mut c, _) = b.open(&conn("worker"), Rights::default(), 1, at(0));
+        let sub = |b: &mut Broker, c: &Connection, f: &str| {
+            b.control(c, Packet::Subscribe(1, None, vec![(f.into(), 1)]))
+                .unwrap()
         };
-        let (mut sub, _) = b.open(&conn("sub"), Rights::default(), 1, 0);
-        b.control(
-            &sub,
-            Packet::Subscribe(1, None, vec![("me/cmd/run".into(), 0)]),
-        )
-        .unwrap();
-        let (c, _) = b.open(&conn("evil"), Rights::default(), 2, 0);
-        let publication = |props| Publish {
+        sub(&mut b, &c, "#");
+        assert!(b.next(&mut c, 1).is_none());
+        sub(&mut b, &c, &filter);
+        let first = b.next(&mut c, 1).unwrap();
+        assert!(first.ends_with(&[1]) && first.windows(32).any(|w| w == hex(&[2; 16]).as_bytes()));
+        assert!(b.next(&mut c, 1).is_none());
+        b.control(&c, Packet::Ack(64, 1)).unwrap();
+        // Live: the refused author's new request stays undelivered.
+        b.stored(other.clone(), request(0, 3));
+        assert!(b.next(&mut c, 1).is_none());
+        b.stored(gw.clone(), request(0, 4));
+        assert!(b.next(&mut c, 1).unwrap().ends_with(&[4]));
+        // A new manifest revokes the rule: the unacknowledged retry, a
+        // live change and the retained replay all stop.
+        b.gate(Box::new(|_, p| !p.starts_with("_to/")));
+        b.close(&c, at(1));
+        let (mut c, _) = b.open(&conn("worker"), Rights::default(), 2, at(1));
+        assert!(b.next(&mut c, 1).is_none());
+        b.stored(gw.clone(), request(0, 5));
+        assert!(b.next(&mut c, 1).is_none());
+        let (mut d, _) = b.open(&conn("late"), Rights::default(), 3, at(1));
+        sub(&mut b, &d, &filter);
+        assert!(b.next(&mut d, 1).is_none());
+        // A grant offers a request stored before it to live subscribers.
+        let allowed = path.clone();
+        b.gate(Box::new(move |a, p| {
+            a == [3; 16] && p == allowed || !p.starts_with("_to/")
+        }));
+        assert!(b.next(&mut d, 1).unwrap().ends_with(&[3]));
+        assert!(b.next(&mut d, 1).is_none());
+        // Other topics pass the gate.
+        b.stored((own, "state".into()), request(0, 6));
+        sub(&mut b, &d, "me/state");
+        assert!(b.next(&mut d, 1).unwrap().ends_with(&[6]));
+    }
+    /// No property name is reserved: `rtsk-source` is an ordinary one.
+    #[test]
+    fn any_user_property_passes() {
+        let mut b = Broker::new([1; 16], 16);
+        b.names.insert("me".into(), [1; 16]);
+        let (c, _) = b.open(&conn("app"), Rights::default(), 1, at(0));
+        let mut raw = vec![38];
+        field(&mut raw, b"rtsk-source");
+        field(&mut raw, b"x");
+        let p = Publish {
             topic: "me/cmd/run".into(),
-            props,
+            props: properties(&raw, &[38]).unwrap(),
             value: b"true".to_vec(),
             flags: 0,
             id: 0,
         };
-        assert_eq!(b.route(&c, &publication(user(b"rtsk-source"))), Err(0x90));
-        assert_eq!(
-            b.will(&c, publication(user(b"rtsk-source")), 60, 1),
-            Err(0x90)
-        );
-        assert!(b.next(&mut sub, 2).is_none());
-        assert!(b.route(&c, &publication(user(b"rtsk-sourcex"))).is_ok());
-        assert!(b.route(&c, &publication(user(b"rtsk"))).is_ok());
+        assert!(b.route(&c, &p).is_ok());
+        assert!(b.will(&c, p, 60, at(1)).is_ok());
     }
 }

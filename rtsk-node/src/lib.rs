@@ -11,6 +11,14 @@ pub fn version_line() -> String {
     }
 }
 
+/// Unix seconds of the build (`RTSK_BUILD_TIME`, the commit time set by
+/// `scripts/build.sh`), zero if unknown: the system clock is never below it.
+pub fn build_time() -> u64 {
+    option_env!("RTSK_BUILD_TIME")
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

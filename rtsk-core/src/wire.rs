@@ -1,19 +1,34 @@
 //! UDP payloads. Fixed-width fields have network byte order.
 //!
-//! Every datagram but HELLO ends with a MAC under the directional pair key
-//! of sender and receiver ([`crate::pair`]), so the source address does not
-//! identify a peer. HELLO carries no MAC and is always empty: it only asks
-//! for contact, so nothing unauthenticated can carry state (D-15, D-16).
+//! Every datagram but INIT ends with a MAC: RESP under the static pair key
+//! of sender and receiver ([`crate::pair`]), every other type under the key
+//! of a session ([`crate::session`]), so the source address does not
+//! identify a peer. INIT carries only the sender and a nonce: nothing
+//! unauthenticated carries state.
 use crate::{consts::*, id::*, pair::Key, record::*};
-/// proto, type, sender, epoch and counter.
+/// proto, type, sender, session tag and counter.
 pub const PREFIX: usize = 30;
 pub const MAC: usize = 16;
 /// Bytes of an authenticated datagram outside its body.
 pub const HEADER: usize = PREFIX + MAC;
 pub const FRAG_HEADER: usize = HEADER + 32;
-pub const HELLO: u8 = 8;
-/// The sender, its epoch and the datagram counter (zero for HELLO).
-pub type Head = (Id, u32, u64);
+pub const INIT: u8 = 8;
+pub const RESP: u8 = 9;
+pub const CONF: u8 = 10;
+/// Bytes of INIT, RESP and CONF: a RESP is never larger than an INIT.
+pub const HANDSHAKE: usize = HEADER + 32;
+pub type Nonce = [u8; 16];
+pub type Tag = [u8; 4];
+/// The fixed fields of a datagram.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct Head {
+    pub kind: u8,
+    pub sender: Id,
+    /// Zero in INIT and RESP.
+    pub tag: Tag,
+    /// Zero in INIT and RESP, at least one in every other type.
+    pub counter: u64,
+}
 fn mac(key: &Key, b: &[u8]) -> [u8; MAC] {
     blake3::keyed_hash(key, b).as_bytes()[..MAC]
         .try_into()
@@ -28,8 +43,12 @@ pub enum Msg {
     Full(u8, u8, Vec<(Id, u64)>),
     Want(u32, Id, u64),
     Done(u32, u32, Id, u64, u64),
-    /// An unauthenticated request for contact, without a body.
-    Hello,
+    /// The initiator's nonce, unauthenticated.
+    Init(Nonce),
+    /// The initiator's and the responder's nonce, under the static key.
+    Resp(Nonce, Nonce),
+    /// Both nonces again, under the key of the session they make.
+    Conf(Nonce, Nonce),
 }
 impl Msg {
     pub fn number(&self) -> Option<u32> {
@@ -38,14 +57,15 @@ impl Msg {
             _ => None,
         }
     }
-    /// The datagram from `a` with `counter`, authenticated by `key`, the
-    /// pair key from `a` to the receiver. HELLO ignores counter and key.
-    pub fn encode(&self, a: Id, epoch: u32, counter: u64, key: &Key) -> Vec<u8> {
-        let hello = matches!(self, Self::Hello);
+    /// The datagram from `a` in the session `tag` with `counter`,
+    /// authenticated by `key`, the key from `a` to the receiver. INIT and
+    /// RESP carry tag and counter zero; INIT ignores the key.
+    pub fn encode(&self, a: Id, tag: Tag, counter: u64, key: &Key) -> Vec<u8> {
+        let open = matches!(self, Self::Init(_) | Self::Resp(..));
         let mut b = vec![PROTO, 0];
         b.extend(a);
-        b.extend(epoch.to_be_bytes());
-        b.extend(if hello { 0 } else { counter }.to_be_bytes());
+        b.extend(if open { [0; 4] } else { tag });
+        b.extend(if open { 0 } else { counter }.to_be_bytes());
         macro_rules! fields {($($v:expr),*)=>{$(b.extend($v.to_be_bytes());)*}}
         use Msg::*;
         b[1] = match self {
@@ -95,58 +115,87 @@ impl Msg {
                 fields!(f, t);
                 7
             }
-            Hello => HELLO,
+            Init(n) => {
+                b.extend(n);
+                // In place of a second nonce and the MAC.
+                b.extend([0; 32]);
+                b[1] = INIT;
+                return b;
+            }
+            Resp(i, r) => {
+                b.extend(i);
+                b.extend(r);
+                RESP
+            }
+            Conf(i, r) => {
+                b.extend(i);
+                b.extend(r);
+                CONF
+            }
         };
-        if !hello {
-            let m = mac(key, &b);
-            b.extend(m)
-        }
+        let m = mac(key, &b);
+        b.extend(m);
         b
     }
-    /// Parse a datagram of at most `mtu` bytes. `key` gives the pair key
-    /// from a sender to this node: an unknown sender is `member`, a wrong
-    /// MAC `mac`, both before the body is read.
-    pub fn parse(
-        bytes: &[u8],
-        mtu: usize,
-        key: impl FnOnce(&Id) -> Option<Key>,
-    ) -> Check<(Head, Self)> {
+    /// Check version, type and the fixed fields of a datagram of at most
+    /// `mtu` bytes, before any key is looked up.
+    pub fn head(bytes: &[u8], mtu: usize) -> Check<Head> {
         if bytes.len() > mtu.min(MTU_MAX) {
-            return Err("format");
+            return Err(Reason::Format);
         }
         let mut r = Reader(bytes);
         if r.byte()? != PROTO {
-            return Err("version");
+            return Err(Reason::Version);
         }
-        let kind = r.byte()?;
-        let sender = r.array()?;
-        let epoch = r.int()?;
-        let counter = r.long()?;
-        use Msg::*;
-        if kind == HELLO {
-            // Anything in a HELLO would be unauthenticated state (D-16).
-            if counter != 0 || !r.0.is_empty() {
-                return Err("format");
-            }
-            return Ok(((sender, epoch, 0), Hello));
-        }
-        if !(1..HELLO).contains(&kind) {
-            return Err("format");
-        }
-        let k = key(&sender).ok_or("member")?;
-        let Some(end) = bytes.len().checked_sub(MAC).filter(|n| *n >= PREFIX) else {
-            return Err("format");
+        let h = Head {
+            kind: r.byte()?,
+            sender: r.array()?,
+            tag: r.array()?,
+            counter: r.long()?,
         };
+        let ok = match h.kind {
+            1..INIT => bytes.len() >= HEADER && h.counter > 0,
+            INIT => {
+                bytes.len() == HANDSHAKE
+                    && h.tag == [0; 4]
+                    && h.counter == 0
+                    && bytes[PREFIX + 16..] == [0; 32]
+            }
+            RESP => bytes.len() == HANDSHAKE && h.tag == [0; 4] && h.counter == 0,
+            CONF => bytes.len() == HANDSHAKE && h.counter > 0,
+            _ => false,
+        };
+        if !ok {
+            return Err(Reason::Format);
+        }
+        Ok(h)
+    }
+    /// The nonces of an INIT (the second is zero), RESP or CONF whose head
+    /// passed [`Msg::head`], before its MAC is checked.
+    pub fn nonces(bytes: &[u8]) -> (Nonce, Nonce) {
+        let n = |i: usize| bytes[PREFIX + i..PREFIX + i + 16].try_into().unwrap();
+        (n(0), n(16))
+    }
+    /// The message of a datagram whose head passed [`Msg::head`]: a wrong
+    /// MAC under `key` is `mac`, before the body is read. Only an INIT has
+    /// no key.
+    pub fn open(bytes: &[u8], h: &Head, key: Option<&Key>) -> Check<Self> {
+        use Msg::*;
+        if h.kind == INIT {
+            return Ok(Init(Self::nonces(bytes).0));
+        }
+        let k = key.ok_or(Reason::Mac)?;
+        let end = bytes.len() - MAC;
         // Constant time: the difference of every byte is folded together.
-        let diff = mac(&k, &bytes[..end])
+        let diff = mac(k, &bytes[..end])
             .iter()
             .zip(&bytes[end..])
             .fold(0, |d, (x, y)| d | (x ^ y));
         if diff != 0 {
-            return Err("mac");
+            return Err(Reason::Mac);
         }
-        r.0 = &bytes[PREFIX..end];
-        let msg = match kind {
+        let mut r = Reader(&bytes[PREFIX..end]);
+        let msg = match h.kind {
             1 => {
                 let n = r.int()?;
                 let w = r.int()?;
@@ -154,12 +203,12 @@ impl Msg {
                 while !r.0.is_empty() {
                     let len = r.int()? as usize;
                     if len < 114 {
-                        return Err("format");
+                        return Err(Reason::Format);
                     }
                     list.push(r.take(len)?.to_vec())
                 }
                 if list.is_empty() {
-                    return Err("format");
+                    return Err(Reason::Format);
                 }
                 Rec(n, w, list)
             }
@@ -174,7 +223,7 @@ impl Msg {
                     || r.0.is_empty()
                     || r.0.len() > (len - off) as usize
                 {
-                    return Err("format");
+                    return Err(Reason::Format);
                 }
                 Frag(n, w, h, len, off, r.take(r.0.len())?.to_vec())
             }
@@ -184,13 +233,13 @@ impl Msg {
                     let n = r.int()?;
                     let k = r.short()?;
                     if k == 0 || n == 0 || n.checked_add(k as u32 - 1).is_none() {
-                        return Err("format");
+                        return Err(Reason::Format);
                     }
                     v.push((n, k))
                 }
                 let c = r.short()?;
                 if c as usize > INPUT_QUEUE {
-                    return Err("format");
+                    return Err(Reason::Format);
                 }
                 Ack(v, c)
             }
@@ -199,7 +248,7 @@ impl Msg {
                 let i = r.byte()?;
                 let n = r.byte()?;
                 if i >= n {
-                    return Err("format");
+                    return Err(Reason::Format);
                 }
                 let mut v = vec![];
                 while !r.0.is_empty() {
@@ -209,15 +258,27 @@ impl Msg {
             }
             6 => Want(r.int()?, r.array()?, r.long()?),
             7 => Done(r.int()?, r.int()?, r.array()?, r.long()?, r.long()?),
-            _ => return Err("format"),
+            RESP => Resp(r.array()?, r.array()?),
+            CONF => Conf(r.array()?, r.array()?),
+            _ => return Err(Reason::Format),
         };
         if !r.0.is_empty() || matches!(msg, Want(0, ..) | Done(0, ..) | Done(_, 0, ..)) {
-            return Err("format");
+            return Err(Reason::Format);
         }
         if matches!(msg,Done(_,_,_,f,t) if f>t) || matches!(msg, Rec(0, ..) | Frag(0, ..)) {
-            return Err("format");
+            return Err(Reason::Format);
         }
-        Ok(((sender, epoch, counter), msg))
+        Ok(msg)
+    }
+    /// [`Msg::head`] and [`Msg::open`] with the key `key` gives for the head.
+    pub fn parse(
+        bytes: &[u8],
+        mtu: usize,
+        key: impl FnOnce(&Head) -> Check<Option<Key>>,
+    ) -> Check<(Head, Self)> {
+        let h = Self::head(bytes, mtu)?;
+        let k = key(&h)?;
+        Ok((h, Self::open(bytes, &h, k.as_ref())?))
     }
 }
 #[cfg(test)]
@@ -225,6 +286,7 @@ mod tests {
     use super::*;
     use Msg::*;
     const K: Key = [5; 32];
+    const T: Tag = [1, 2, 3, 4];
     fn all(a: Id) -> Vec<Msg> {
         vec![
             Rec(1, 0, vec![vec![0; 114]]),
@@ -234,79 +296,160 @@ mod tests {
             Full(0, 1, vec![(a, 99)]),
             Want(7, a, 99),
             Done(8, 7, a, 99, 111),
+            Resp([3; 16], [4; 16]),
+            Conf([3; 16], [4; 16]),
         ]
+    }
+    fn parse(b: &[u8], key: Option<Key>) -> Check<(Head, Msg)> {
+        Msg::parse(b, 1200, |_| Ok(key))
     }
     #[test]
     fn round_trip() {
         let a = [7; 16];
         for msg in all(a) {
-            let b = msg.encode(a, 6, 9, &K);
-            assert_eq!(b.len(), msg.encode(a, 6, 9, &[0; 32]).len());
-            assert_eq!(Msg::parse(&b, 1200, |_| Some(K)), Ok(((a, 6, 9), msg)));
-            assert!(Msg::parse(&b, b.len() - 1, |_| Some(K)).is_err())
+            let b = msg.encode(a, T, 9, &K);
+            assert_eq!(b.len(), msg.encode(a, T, 9, &[0; 32]).len());
+            let (h, m) = parse(&b, Some(K)).unwrap();
+            assert_eq!(m, msg);
+            assert_eq!((h.kind, h.sender), (b[1], a));
+            let open = matches!(msg, Resp(..));
+            assert_eq!(h.tag, if open { [0; 4] } else { T });
+            assert_eq!(h.counter, if open { 0 } else { 9 });
+            assert!(Msg::parse(&b, b.len() - 1, |_| Ok(Some(K))).is_err())
         }
-        let b = Hello.encode(a, 6, 9, &K);
-        let none = |_: &Id| -> Option<Key> { panic!("HELLO needs no key") };
-        assert_eq!(Msg::parse(&b, 1200, none), Ok(((a, 6, 0), Hello)));
-        assert_eq!(b.len(), PREFIX);
-        assert_eq!(Sum(a).encode(a, 6, 9, &K).len(), HEADER + 16);
+        let b = Init([6; 16]).encode(a, T, 9, &K);
+        let (h, m) = parse(&b, None).unwrap();
+        assert_eq!(
+            (h.kind, h.tag, h.counter, m),
+            (INIT, [0; 4], 0, Init([6; 16]))
+        );
+        assert_eq!(b.len(), HANDSHAKE);
+        assert_eq!(b.len(), 78);
+        for msg in [Resp([1; 16], [2; 16]), Conf([1; 16], [2; 16])] {
+            assert_eq!(msg.encode(a, T, 9, &K).len(), HANDSHAKE);
+        }
+        assert_eq!(Sum(a).encode(a, T, 9, &K).len(), HEADER + 16);
     }
     #[test]
     fn any_flipped_bit_fails_the_mac() {
         let a = [7; 16];
         for msg in all(a) {
-            let b = msg.encode(a, 6, 9, &K);
+            let b = msg.encode(a, T, 9, &K);
             // The type byte selects the parser, the sender selects the key.
             for i in (0..b.len() * 8).filter(|i| !(8..16).contains(i)) {
                 let mut x = b.clone();
                 x[i / 8] ^= 1 << (i % 8);
-                let r = Msg::parse(&x, 1200, |s| (*s == a).then_some(K));
+                let r = Msg::parse(&x, 1200, |h| {
+                    if h.sender == a {
+                        Ok(Some(K))
+                    } else {
+                        Err(Reason::Member)
+                    }
+                });
                 assert!(
-                    matches!(r, Err("mac" | "member" | "version" | "format")),
+                    matches!(
+                        r,
+                        Err(Reason::Mac | Reason::Member | Reason::Version | Reason::Format)
+                    ),
                     "bit {i}: {r:?}"
                 );
-                if i >= 18 * 8 {
-                    assert_eq!(r, Err("mac"), "bit {i}");
+                if i >= 18 * 8 && !(matches!(msg, Resp(..)) && i < PREFIX * 8) {
+                    assert_eq!(r, Err(Reason::Mac), "bit {i}");
                 }
             }
         }
     }
     #[test]
-    fn a_wrong_pair_key_fails_the_mac() {
+    fn a_wrong_key_fails_the_mac() {
         let a = [7; 16];
-        let b = Sum(a).encode(a, 6, 9, &K);
-        assert_eq!(Msg::parse(&b, 1200, |_| Some([6; 32])), Err("mac"));
-        assert_eq!(Msg::parse(&b, 1200, |_| None), Err("member"));
+        let b = Sum(a).encode(a, T, 9, &K);
+        assert_eq!(parse(&b, Some([6; 32])), Err(Reason::Mac));
+        assert_eq!(parse(&b, None), Err(Reason::Mac));
         let mut short = b.clone();
         short.truncate(PREFIX + 3);
-        assert_eq!(Msg::parse(&short, 1200, |_| Some(K)), Err("format"));
-        let mut hello = Hello.encode(a, 6, 0, &K);
-        hello[29] = 1;
-        assert_eq!(Msg::parse(&hello, 1200, |_| None), Err("format"));
+        assert_eq!(parse(&short, Some(K)), Err(Reason::Format));
     }
+    /// INIT, RESP and CONF have one size and fixed fields; anything else
+    /// is `format` before a key is looked up.
     #[test]
-    fn a_hello_with_data_is_refused() {
-        // D-16: the former manifest fragment, or any byte after the prefix.
+    fn handshake_fields_are_fixed() {
         let a = [7; 16];
-        for body in [vec![0], vec![1; 24], vec![2; 600]] {
-            let mut b = Hello.encode(a, 6, 0, &K);
-            b.extend(&body);
-            assert_eq!(Msg::parse(&b, 1200, |_| None), Err("format"));
+        let never = |_: &Head| -> Check<Option<Key>> { panic!("no key before the head") };
+        for msg in [
+            Init([1; 16]),
+            Resp([1; 16], [2; 16]),
+            Conf([1; 16], [2; 16]),
+        ] {
+            let b = msg.encode(a, T, 9, &K);
+            let mut long = b.clone();
+            long.push(0);
+            assert_eq!(Msg::parse(&long, 1200, never), Err(Reason::Format));
+            assert_eq!(
+                Msg::parse(&b[..b.len() - 1], 1200, never),
+                Err(Reason::Format)
+            );
+        }
+        let init = Init([1; 16]).encode(a, T, 9, &K);
+        for i in (18..PREFIX).chain(PREFIX + 16..HANDSHAKE) {
+            let mut x = init.clone();
+            x[i] ^= 1;
+            assert_eq!(Msg::parse(&x, 1200, never), Err(Reason::Format), "{i}");
+        }
+        let resp = Resp([1; 16], [2; 16]).encode(a, T, 9, &K);
+        for i in 18..PREFIX {
+            let mut x = resp.clone();
+            x[i] ^= 1;
+            assert_eq!(Msg::parse(&x, 1200, never), Err(Reason::Format), "{i}");
+        }
+        // A CONF and every type of a session need a counter.
+        for msg in all(a).into_iter().filter(|m| !matches!(m, Resp(..))) {
+            let b = msg.encode(a, T, 0, &K);
+            assert_eq!(Msg::parse(&b, 1200, never), Err(Reason::Format));
+        }
+        for kind in [0, 11, 255] {
+            let mut x = init.clone();
+            x[1] = kind;
+            assert_eq!(Msg::parse(&x, 1200, never), Err(Reason::Format));
         }
     }
     proptest::proptest! {
         #[test]
         fn fuzz(mut b in proptest::collection::vec(proptest::prelude::any::<u8>(), 2..2048), valid in proptest::prelude::any::<bool>()) {
             b[0] = 1;
-            b[1] = b[1] % 8 + 1;
-            if valid && b[1] != HELLO && b.len() >= HEADER {
+            b[1] = b[1] % 10 + 1;
+            if valid && b[1] != INIT && b.len() >= HEADER {
                 // A valid MAC over a random body reaches the body parser.
                 let end = b.len() - MAC;
                 let m = mac(&K, &b[..end]);
                 b[end..].copy_from_slice(&m);
-                proptest::prop_assert_ne!(Msg::parse(&b, 2048, |_| Some(K)), Err("mac"));
+                proptest::prop_assert_ne!(parse(&b, Some(K)), Err(Reason::Mac));
             }
-            let _ = Msg::parse(&b, 2048, |_| Some(K));
+            let _ = parse(&b, Some(K));
+            let _ = parse(&b, None);
+        }
+        /// Every field of a handshake datagram changed: a valid one parses
+        /// to what was sent, anything else fails.
+        #[test]
+        fn forged_handshakes(kind in 8u8..=10, i in 0usize..HANDSHAKE, x in 1u8..=255) {
+            let a = [7; 16];
+            let msg = match kind {
+                INIT => Init([1; 16]),
+                RESP => Resp([1; 16], [2; 16]),
+                _ => Conf([1; 16], [2; 16]),
+            };
+            let mut b = msg.encode(a, T, 9, &K);
+            b[i] ^= x;
+            let r = parse(&b, Some(K));
+            if kind == INIT && (PREFIX..PREFIX + 16).contains(&i) {
+                // The nonce is not authenticated: any value is an INIT.
+                let mut n = [1; 16];
+                n[i - PREFIX] ^= x;
+                proptest::prop_assert_eq!(r.map(|(_, m)| m), Ok(Init(n)));
+            } else if kind == INIT && (2..18).contains(&i) {
+                proptest::prop_assert!(r.is_ok());
+            } else {
+                proptest::prop_assert!(r.is_err(), "{:?}", r);
+            }
         }
     }
 }

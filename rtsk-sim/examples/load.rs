@@ -11,15 +11,15 @@ fn main() {
     );
     s.logging = false;
     s.run(5000);
-    s.obs.bytes.fill([0; 9]);
+    s.obs.bytes.fill([0; 11]);
     for round in 0..6 {
         for i in 0..30 {
             s.publish(i, i, "sample", &[round; 128], None).unwrap();
             s.run(if i % 3 == 2 { 334 } else { 333 });
         }
     }
-    println!("|Node|REC|FRAG|ACK|SUM|SUMFULL|WANT|DONE|HELLO|Total|");
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    println!("|Node|REC|FRAG|ACK|SUM|SUMFULL|WANT|DONE|INIT|RESP|CONF|Total|");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for (i, row) in s.obs.bytes.iter().enumerate() {
         print!("|{i}|");
         for item in &row[1..] {

@@ -160,12 +160,19 @@ def run(children):
     def status(name):
         return json.loads(cli('status', '--config', name + '/rtsk.yaml'))
 
-    def update():
+    def update(nodes='abc'):
         serial = int(cli('admin', 'sign').split()[-1])
         cli('manifest', 'load', 'rtsk-admin/manifest.signed', '--config', 'a/rtsk.yaml')
-        wait_for(lambda: all(status(n)['manifest'] == serial for n in 'abc'))
+        wait_for(lambda: all(status(n)['manifest'] == serial for n in nodes))
+        return serial
+
+    def settled(name):
+        s = status(name)
+        return s['marks'].get(s['id'], 0) > 0
 
     a, b, c = map(connect, tcp)
+    # Fresh data directories: own writes start after the startup window.
+    wait_for(lambda: all(settled(n) for n in 'abc'))
     if '--external' in sys.argv[2:]:
         interoperability(tcp[0],status('a')['id'])
     # An immediately expired update must not break subsequent writes.
@@ -176,32 +183,76 @@ def run(children):
     assert kind == 0x90 and ack[-1] == 0, ack
     publish(a, b'a/state', b'local')
     assert receive(c)[1].endswith(b'local')
-    publish(a, b'b/state', b'denied')
-    wait_for(lambda: status('b')['diag'].get('to.denied', 0) > 0)
+    # P4: a request stays a record of its sender at `_to/<target>/<path>`;
+    # the sender refuses what the target's accept_to does not allow.
+    a_id, b_id = (status(n)['id'].encode() for n in 'ab')
+    publish(a, b'b/state', b'denied', 0x87)
     cli('admin', 'accept-to', 'b', '--from', 'a', '--paths', 'state')
     update()
+    requests = b'+/_to/' + b_id + b'/state'
+    kind, ack = request(b, 0x82, b'\0\x02\0' + string(requests) + b'\0')
+    assert kind == 0x90 and ack[-1] == 0, ack
     publish(a, b'b/state', b'allowed')
-    applied = receive(c)[1]
-    assert applied.endswith(b'allowed')
+    kind, command = receive(b)
+    assert command[2:].startswith(a_id + b'/_to/' + b_id + b'/state') and command.endswith(b'allowed')
 
-    # P4 carries opaque binary correlation data. B owns the reply topic.
-    reply_topic = applied[2:34] + b'/reply'
-    for client, topic in [(a, reply_topic), (b, b'b/state')]:
-        kind, ack = request(client, 0x82, b'\0\x02\0' + string(topic) + b'\x20')
-        assert kind == 0x90 and ack[-1] == 0
+    # Request and response: B's application answers on its own topic, which
+    # ordinary replication brings to A.
+    reply_topic = b_id + b'/reply'
+    kind, ack = request(a, 0x82, b'\0\x03\0' + string(reply_topic) + b'\x20')
+    assert kind == 0x90 and ack[-1] == 0
     correlation = b'\x09' + string(b'\x00\xff')
     props = b'\x08' + string(reply_topic) + correlation
-    kind, ack = request(a, 0x32, string(b'b/state') + b'\0\x03' + bytes([len(props)]) + props + b'on')
+    kind, ack = request(a, 0x32, string(b'b/state') + b'\0\x04' + bytes([len(props)]) + props + b'on')
     assert kind == 0x40 and ack[2] == 0
     kind, command = receive(b)
-    assert kind == 0x30 and props in command and b'rtsk-source' in command and command.endswith(b'on')
-    kind, ack = request(b, 0x32, string(reply_topic) + b'\0\x04' + bytes([len(correlation)]) + correlation + b'ok')
+    assert kind & 0xf0 == 0x30 and props in command and command.endswith(b'on')
+    kind, ack = request(b, 0x32, string(reply_topic) + b'\0\x05' + bytes([len(correlation)]) + correlation + b'ok')
     assert kind == 0x40 and ack[2] == 0
     kind, result = receive(a)
     assert kind == 0x30 and correlation in result and result.endswith(b'ok')
-    cli('admin', 'remove-node', 'b')
+
+    # A manifest without the rule stops delivery, retained replay included.
+    publish(a, b'b/state', b'kept')
+    assert receive(b)[1].endswith(b'kept')
+    cli('admin', 'accept-to', 'b', '--clear')
     update()
-    publish(b, b'b/state', b'excluded', 0x87)
+    kind, ack = request(b, 0x82, b'\0\x06\0' + string(b'+/_to/' + b_id + b'/#') + b'\0')
+    assert kind == 0x90 and ack[-1] == 0, ack
+    assert not select.select([b], [], [], 1)[0], 'revoked request delivered'
+    publish(a, b'b/state', b'refused', 0x87)
+    # A removed member gets nothing: it keeps the old manifest, and nothing
+    # it writes reaches the others.
+    cli('admin', 'remove-node', 'b')
+    serial = update('ac')
+    assert status('b')['manifest'] < serial
+    publish(a, b'b/state', b'gone', 0x90)
+    # Loading the removal on it saves the manifest and stops it with exit
+    # code 3.
+    cli('manifest', 'load', 'rtsk-admin/manifest.signed', '--config', 'b/rtsk.yaml')
+    assert children[1].wait(timeout=10) == 3
+    assert b'"serial": ' + str(serial).encode() in Path('b/data/trust.json').read_bytes()
+    # Readmission: add the same key again, issue a new invite and join with
+    # the config in place; join replaces only the trust file.
+    pubkey = cli('id', '--key', 'b/node.key').split()[1]
+    cli('admin', 'add-node', '--name', 'b', '--pubkey', pubkey, '--addr', addresses[1])
+    serial = update('ac')
+    config = Path('b/rtsk.yaml').read_bytes()
+    os.remove('b.invite')
+    terminal('admin', 'invite', '--name', 'b', '--bootstrap', addresses[0], '--log2n', '12')
+    terminal('join', 'b.invite', '--config', 'b/rtsk.yaml')
+    assert Path('b/rtsk.yaml').read_bytes() == config
+    children[1] = subprocess.Popen([BIN, 'run', '--config', 'b/rtsk.yaml'])
+
+    def readmitted():
+        try:
+            return status('b')['manifest'] == serial
+        except subprocess.CalledProcessError:
+            return False
+    wait_for(readmitted)
+    publish(a, b'a/again', b'x')
+    mark = status('a')['marks'][a_id.decode()]
+    wait_for(lambda: status('b')['marks'].get(a_id.decode(), 0) >= mark)
 
 
 with tempfile.TemporaryDirectory() as temp:

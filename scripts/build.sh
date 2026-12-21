@@ -8,6 +8,10 @@ if test -n "$(git status --porcelain --untracked-files=normal)"; then
     RTSK_REVISION=$RTSK_REVISION-dirty
 fi
 export RTSK_REVISION
+# The commit time, not the build time, keeps builds reproducible; the node
+# takes it as the earliest possible clock (the clock floor).
+RTSK_BUILD_TIME=$(git log -1 --format=%ct HEAD)
+export RTSK_BUILD_TIME
 rustc --version
 case "${1:-native}" in
     native)

@@ -1,7 +1,97 @@
 use crate::{consts::*, id::*};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use std::sync::Arc;
-pub type Check<T> = Result<T, &'static str>;
+/// Defines `Reason` with its stable names; `Reason::ALL` lists every one.
+macro_rules! reasons {
+    ($($(#[$doc:meta])* $v:ident = $s:literal,)*) => {
+        /// Why an input was refused. The name goes into logs, `drop.*`
+        /// counters and control replies, so it never changes.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum Reason {
+            $($(#[$doc])* $v,)*
+        }
+        impl Reason {
+            pub const ALL: &[Reason] = &[$(Reason::$v,)*];
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Reason::$v => $s,)*
+                }
+            }
+        }
+    };
+}
+reasons! {
+    /// Malformed bytes or a value outside its limits.
+    Format = "format",
+    /// An unknown protocol version.
+    Version = "version",
+    /// A datagram whose MAC does not hold.
+    Mac = "mac",
+    /// The sender, author or target is not a member, or this node is not one.
+    Member = "member",
+    /// A datagram counter already seen in its session, or a handshake
+    /// datagram that matches no open series or switch.
+    Replay = "replay",
+    /// A datagram of no current session, or a CONF that loses a crossing
+    /// handshake.
+    Session = "session",
+    /// A message ID outside the receive window.
+    Window = "window",
+    /// Older than the record or manifest held.
+    Stale = "stale",
+    /// The same record again.
+    Dup = "dup",
+    /// A signature that does not verify.
+    Sig = "sig",
+    /// A lifetime beyond the allowed maximum.
+    Future = "future",
+    /// A lifetime that has already passed.
+    Expired = "expired",
+    /// An author's quota or the own sequence reservation is exhausted.
+    Quota = "quota",
+    /// A manifest that does not parse or does not pass its checks.
+    Manifest = "manifest",
+    /// A manifest not signed by a trusted root.
+    Root = "root",
+    /// A stream datagram that matches no open WANT.
+    Stream = "stream",
+    /// A DONE above what signed records establish.
+    Unverified = "unverified",
+    /// Reassembly limits exceeded.
+    Reassembly = "reassembly",
+    /// A snapshot whose checksum does not match.
+    Checksum = "checksum",
+    /// A snapshot that ends early.
+    Truncated = "truncated snapshot",
+    /// No sequence numbers left to reserve.
+    Exhausted = "sequence exhausted",
+    /// The system clock is below the clock floor: the node signs nothing.
+    Clock = "clock",
+    /// Invalid core settings.
+    Config = "config",
+    /// The trust file holds no manifest its roots sign.
+    NoManifest = "no valid manifest, run rtsk join",
+    /// The manifest does not name this node: it stops until `rtsk join`.
+    Excluded = "not a member, run rtsk join",
+    /// A remote write the target's `accept_to` does not allow.
+    Acl = "acl",
+}
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl serde::Serialize for Reason {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+impl From<Reason> for String {
+    fn from(r: Reason) -> String {
+        r.as_str().into()
+    }
+}
+pub type Check<T> = Result<T, Reason>;
 const DOMAIN: &[u8] = b"rtsk-record-v1";
 #[derive(Clone, Debug)]
 pub struct Record {
@@ -41,7 +131,7 @@ pub fn target(s: &str) -> Option<(Id, &str)> {
 pub(crate) struct Reader<'a>(pub &'a [u8]);
 impl<'a> Reader<'a> {
     pub fn take(&mut self, n: usize) -> Check<&'a [u8]> {
-        let (a, b) = self.0.split_at_checked(n).ok_or("format")?;
+        let (a, b) = self.0.split_at_checked(n).ok_or(Reason::Format)?;
         self.0 = b;
         Ok(a)
     }
@@ -62,19 +152,20 @@ impl<'a> Reader<'a> {
     }
     pub fn string(&mut self) -> Check<&'a str> {
         let n = self.short()?;
-        std::str::from_utf8(self.take(n as usize)?).map_err(|_| "format")
+        std::str::from_utf8(self.take(n as usize)?).map_err(|_| Reason::Format)
     }
 }
-pub fn source(props: &[u8]) -> Check<Option<(Id, u64)>> {
+/// Check stored MQTT properties: TLV types 1 to 5, each but User Property
+/// at most once, with the MQTT value rules.
+pub fn check_props(props: &[u8]) -> Check<()> {
     let mut r = Reader(props);
-    let mut source = None;
     let mut seen = 0u8;
     while !r.0.is_empty() {
         let typ = r.byte()?;
         let n = r.short()? as usize;
         let v = r.take(n)?;
-        if !(1..=6).contains(&typ) || typ != 5 && seen & (1 << typ) != 0 {
-            return Err("format");
+        if !(1..=5).contains(&typ) || typ != 5 && seen & (1 << typ) != 0 {
+            return Err(Reason::Format);
         }
         seen |= 1 << typ;
         match typ {
@@ -86,30 +177,22 @@ pub fn source(props: &[u8]) -> Check<Option<(Id, u64)>> {
             4 => {}
             5 => {
                 let mut pair = Reader(v);
-                let name = pair.string()?;
-                if name == "rtsk-source" || name.contains(char::from(0)) {
-                    return Err("format");
-                }
-                if pair.string()?.contains(char::from(0)) {
-                    return Err("format");
-                }
-                if !pair.0.is_empty() {
-                    return Err("format");
+                if pair.string()?.contains(char::from(0))
+                    || pair.string()?.contains(char::from(0))
+                    || !pair.0.is_empty()
+                {
+                    return Err(Reason::Format);
                 }
             }
-            6 if n == 24 => {
-                let mut s = Reader(v);
-                source = Some((s.array()?, s.long()?))
-            }
-            _ => return Err("format"),
+            _ => return Err(Reason::Format),
         }
     }
-    Ok(source)
+    Ok(())
 }
 impl Record {
     pub fn sign(key: &SigningKey, seq: u64, prev: u64, w: Write<'_>) -> Check<Self> {
         if w.value.len() > VALUE_MAX || w.props.len() > PROPS_MAX || w.path.len() > 292 {
-            return Err("format");
+            return Err(Reason::Format);
         }
         let mut b = vec![1, w.flags];
         b.extend(id(key.verifying_key().as_bytes()));
@@ -127,11 +210,11 @@ impl Record {
     }
     pub fn parse(b: &[u8]) -> Check<Self> {
         if b.len() > MAX_RECORD || b.len() < 114 {
-            return Err("format");
+            return Err(Reason::Format);
         }
         let mut r = Reader(b);
         if r.byte()? != 1 {
-            return Err("format");
+            return Err(Reason::Format);
         }
         let flags = r.byte()?;
         let author = r.array()?;
@@ -145,22 +228,20 @@ impl Record {
                 || valid_path(p, false)
                 || target(p).is_some_and(|(_, t)| valid_path(t, false)))
         {
-            return Err("format");
+            return Err(Reason::Format);
         }
         let n = r.int()? as usize;
         if n > VALUE_MAX || flags & 1 != 0 && (flags != 3 || n != 0) {
-            return Err("format");
+            return Err(Reason::Format);
         }
         let start = b.len() - r.0.len();
         r.take(n)?;
         let end = start + n;
         let m = r.short()? as usize;
         if m > PROPS_MAX || r.0.len() != m + 64 {
-            return Err("format");
+            return Err(Reason::Format);
         }
-        if source(r.take(m)?)?.is_some() && p.starts_with('_') {
-            return Err("format");
-        }
+        check_props(r.take(m)?)?;
         Ok(Self {
             author,
             flags,
@@ -195,6 +276,74 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Logs, `drop.*` counters and control replies use these names: they
+    /// never change and never collide.
+    #[test]
+    fn reason_names_are_unique_and_stable() {
+        let names: Vec<_> = Reason::ALL.iter().map(|r| r.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "format",
+                "version",
+                "mac",
+                "member",
+                "replay",
+                "session",
+                "window",
+                "stale",
+                "dup",
+                "sig",
+                "future",
+                "expired",
+                "quota",
+                "manifest",
+                "root",
+                "stream",
+                "unverified",
+                "reassembly",
+                "checksum",
+                "truncated snapshot",
+                "sequence exhausted",
+                "clock",
+                "config",
+                "no valid manifest, run rtsk join",
+                "not a member, run rtsk join",
+                "acl",
+            ]
+        );
+        let unique: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len());
+        for r in Reason::ALL {
+            assert_eq!(r.to_string(), r.as_str());
+            assert_eq!(serde_json::to_value(r).unwrap(), r.as_str());
+        }
+    }
+    /// Stored properties are MQTT ones only (types 1 to 5); no name is
+    /// reserved any more.
+    #[test]
+    fn properties() {
+        let user = |name: &[u8]| {
+            let mut v = vec![5, 0, (name.len() + 5) as u8, 0, name.len() as u8];
+            v.extend(name);
+            v.extend([0, 1, b'v']);
+            v
+        };
+        assert_eq!(check_props(&user(b"rtsk-source")), Ok(()));
+        assert_eq!(check_props(&[user(b"a"), user(b"b")].concat()), Ok(()));
+        assert_eq!(check_props(&[1, 0, 1, 1]), Ok(()));
+        let mut source = vec![6, 0, 24];
+        source.extend([1; 24]);
+        for bad in [
+            &source[..],
+            &[1, 0, 1, 2],
+            &[1, 0, 1, 1, 1, 0, 1, 0],
+            &[7, 0, 0],
+            &[4, 0, 2, 1],
+        ] {
+            assert_eq!(check_props(bad), Err(Reason::Format), "{bad:?}");
+        }
+    }
     proptest::proptest! {#[test]fn fuzz(b in proptest::collection::vec(proptest::prelude::any::<u8>(),0..2048)){let _=Record::parse(&b);}}
     #[test]
     fn signed() {

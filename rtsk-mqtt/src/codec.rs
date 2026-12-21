@@ -413,19 +413,6 @@ pub fn outgoing(mut tlv: &[u8]) -> Result<Vec<u8>> {
                 out.push(38);
                 out.extend(v)
             }
-            6 if v.len() == 24 => {
-                out.push(38);
-                field(&mut out, b"rtsk-source");
-                field(
-                    &mut out,
-                    format!(
-                        "{}:{}",
-                        crate::hex(&v[..16]),
-                        u64::from_be_bytes(v[16..].try_into().unwrap())
-                    )
-                    .as_bytes(),
-                )
-            }
             _ => return Err(0x81),
         }
     }
@@ -442,11 +429,10 @@ mod tests {
         ];
         let mut t = properties(&props, PUBLISH).unwrap().tlv;
         assert_eq!(outgoing(&t).unwrap(), props);
+        // A former P4 source TLV is no stored property.
         t.extend([6, 0, 24]);
-        t.extend([1; 16]);
-        t.extend(55u64.to_be_bytes());
-        let out = outgoing(&t).unwrap();
-        assert!(out.ends_with(format!("{}:55", "01".repeat(16)).as_bytes()));
+        t.extend([1; 24]);
+        assert!(outgoing(&t).is_err());
     }
     #[test]
     fn payload_format() {

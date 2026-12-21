@@ -1,0 +1,81 @@
+[package]
+name = "rtsk-fuzz"
+description = "Coverage-guided fuzz targets for every parser of rtsk (cargo-fuzz, nightly)"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Its own workspace: the fuzz targets need nightly and libFuzzer, so the
+# main workspace never builds them.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rtsk-core = { path = "../rtsk-core" }
+rtsk-mqtt = { path = "../rtsk-mqtt" }
+blake3 = "1.8"
+ed25519-dalek = "3.0"
+serde_json = "1"
+# For the WebSocket parser of rtsk-node, compiled in from its source file
+# (the module lives in the binary, not in the library).
+base64 = "0.22"
+sha1 = "0.11"
+
+# The WebSocket module brings the tests of rtsk-node, which need its crate.
+[lib]
+test = false
+doctest = false
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "record"
+path = "fuzz_targets/record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot"
+path = "fuzz_targets/snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mqtt"
+path = "fuzz_targets/mqtt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ws"
+path = "fuzz_targets/ws.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "datagram"
+path = "fuzz_targets/datagram.rs"
+test = false
+doc = false
+bench = false
+
+# Not a fuzz target: writes the seed corpora (scripts/fuzz.sh runs it).
+[[example]]
+name = "seeds"
+path = "examples/seeds.rs"

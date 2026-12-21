@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -26,6 +26,9 @@ pub fn hash_password(password: &[u8]) -> String {
         .expect("Argon2id with default parameters")
         .to_string()
 }
+
+/// Largest memory cost of a settings hash, KiB: four concurrent checks stay within 256 MiB.
+const MAX_HASH_MEMORY_KIB: u32 = 65536;
 
 /// Check of a hash from the settings: a PHC string of the Argon2id algorithm (A8). A password
 /// is checked against such a hash by [`verify_password`].
@@ -41,11 +44,11 @@ pub fn check_hash(hash: &str) -> Result<(), String> {
     if argon2::Params::try_from(&h)
         .map_err(|e| e.to_string())?
         .m_cost()
-        > 262144
+        > MAX_HASH_MEMORY_KIB
         || h.salt.is_none()
         || h.hash.is_none()
     {
-        return Err("invalid hash or memory cost over 256 MiB".into());
+        return Err("invalid hash or memory cost over 64 MiB".into());
     }
     Ok(())
 }
@@ -202,8 +205,14 @@ impl AsRef<[u8]> for Value {
     }
 }
 impl Server {
-    pub fn names(&mut self, names: Names) {
-        self.state.broker.lock().unwrap().names = names
+    /// The manifest's names and the delivery gate of its `accept_to` rules.
+    pub fn names(&mut self, names: Names, gate: rtsk_mqtt::Gate) {
+        let mut broker = self.state.broker.lock().unwrap();
+        broker.names = names;
+        broker.gate(gate);
+        drop(broker);
+        // Waiting sessions recheck what they may now be sent.
+        self.state.wake.send_replace(());
     }
     pub fn diag(&self, out: &mut BTreeMap<String, u64>) {
         let mut broker = self.state.broker.lock().unwrap();
@@ -240,11 +249,14 @@ impl Server {
         self.state.broker.lock().unwrap().prune(keep)
     }
 }
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+/// The runtime's clocks: monotonic for the broker's timers, Unix seconds
+/// for record lifetimes.
+fn now() -> Now {
+    let n = crate::runtime::now();
+    Now {
+        mono: n.mono,
+        unix: n.unix,
+    }
 }
 pub async fn start(cfg: Config, own: Id) -> Result<Server, String> {
     cfg.validate()?;
@@ -592,7 +604,7 @@ async fn run(s: &State, io: &mut Transport, c: &mut Connection, keep: u16) -> Re
         if !s.broker.lock().unwrap().active(c) {
             return Err(0x8e);
         }
-        let outbound = s.broker.lock().unwrap().outbound(c, now());
+        let outbound = s.broker.lock().unwrap().outbound(c, now().unix);
         let sent = outbound.is_some();
         if let Some(out) = outbound {
             io.publish(out).await?;
@@ -769,10 +781,29 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert_eq!(login_reply(port, b"secret").await[3], 0);
     }
+    /// The README's rights for a request worker pass the settings check.
+    #[test]
+    fn request_rights_with_self() {
+        let user = |sub: &str| User {
+            name: "sensor".into(),
+            hash: hash_password(b"x"),
+            publish: Some(vec!["{self}/sensors/#".into()]),
+            subscribe: Some(vec![sub.into()]),
+        };
+        let mut c = Config {
+            users: vec![user("+/_to/{self}/cmd/#")],
+            ..Default::default()
+        };
+        assert!(c.validate().is_ok());
+        c.users = vec![user("+/cmd/{self}")];
+        assert!(c.validate().is_err());
+    }
     #[test]
     fn hash_limit() {
         let hash = hash_password(b"hello");
         assert!(check_hash(&hash).is_ok());
         assert!(check_hash(&hash.replace("m=19456", "m=2097152")).is_err());
+        assert!(check_hash(&hash.replace("m=19456", "m=65537")).is_err());
+        assert!(check_hash(&hash.replace("m=19456", "m=65536")).is_ok());
     }
 }

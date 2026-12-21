@@ -25,7 +25,7 @@ rpassword = "7"
 if-addrs = "0.15"
 tokio = { version = "1.53", features = ["rt", "rt-multi-thread", "net", "time", "sync", "signal", "macros", "io-util"] }
 socket2 = { version = "0.6", features = ["all"] }
-nix = { version = "0.31", features = ["socket", "uio", "net"] }
+nix = { version = "0.31", features = ["socket", "uio", "net", "time"] }
 sha1 = "0.11"
 tempfile = "3"
 scrypt = "0.12"

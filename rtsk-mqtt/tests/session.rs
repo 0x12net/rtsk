@@ -1,7 +1,14 @@
 //! Cross-packet semantics from a client's perspective.
-use rtsk_mqtt::{Broker, Record, Rights, codec::*};
+use rtsk_mqtt::{Broker, Now, Record, Rights, codec::*};
 use std::sync::Arc;
 
+/// Both clocks at `s` seconds.
+fn at(s: u64) -> Now {
+    Now {
+        mono: s * 1000,
+        unix: s,
+    }
+}
 fn connect() -> Connect {
     Connect {
         clean: false,
@@ -43,21 +50,21 @@ fn publish(b: &[u8]) -> Publish {
 fn resume_retries_original_before_latest_and_rechecks_rights() {
     let mut b = broker();
     let setup = connect();
-    let (mut c, _) = b.open(&setup, Rights::default(), 1, 0);
+    let (mut c, _) = b.open(&setup, Rights::default(), 1, at(0));
     b.control(&c, Packet::Subscribe(1, None, vec![("#".into(), 1)]))
         .unwrap();
     b.stored(([2; 16], "temp".into()), record(1));
     let sent = publish(&b.next(&mut c, 1).unwrap());
     assert_eq!(sent.flags, 2);
     assert_eq!(sent.value, [1]);
-    b.close(&c, 2);
+    b.close(&c, at(2));
     b.stored(([2; 16], "temp".into()), record(2));
     b.stored(([2; 16], "private".into()), record(3));
     let acl = Rights {
         subscribe: Some(vec!["b/temp".into()]),
         publish: Some(vec![]),
     };
-    let (mut c, present) = b.open(&setup, acl, 2, 5);
+    let (mut c, present) = b.open(&setup, acl, 2, at(5));
     assert!(present);
     let resumed = publish(&b.next(&mut c, 6).unwrap());
     assert_eq!(resumed.value, [1]);
@@ -78,7 +85,7 @@ fn resume_retries_original_before_latest_and_rechecks_rights() {
 fn qos2_survives_resume_until_pubrel() {
     let mut b = broker();
     let setup = connect();
-    let (mut c, _) = b.open(&setup, Rights::default(), 1, 1);
+    let (mut c, _) = b.open(&setup, Rights::default(), 1, at(1));
     for id in 1..=256 {
         let p = Publish {
             flags: 4,
@@ -90,8 +97,8 @@ fn qos2_survives_resume_until_pubrel() {
         assert_eq!(b.duplicate(&c, &p), None);
         assert_eq!(b.finish(&mut c, &p, 0)[0], 80);
     }
-    b.close(&c, 2);
-    let (c, present) = b.open(&setup, Rights::default(), 2, 3);
+    b.close(&c, at(2));
+    let (c, present) = b.open(&setup, Rights::default(), 2, at(3));
     assert!(present);
     let mut p = Publish {
         flags: 12,
@@ -117,16 +124,16 @@ fn packet_limit_and_aliases_are_connection_local() {
     let mut setup = connect();
     setup.props.max = Some(8);
     setup.props.aliases = 1;
-    let (mut c, _) = b.open(&setup, Rights::default(), 1, 0);
+    let (mut c, _) = b.open(&setup, Rights::default(), 1, at(0));
     b.control(&c, Packet::Subscribe(1, None, vec![("a/temp".into(), 0)]))
         .unwrap();
     let topic = ([1; 16], "temp".to_owned());
     b.stored(topic.clone(), record(42));
     assert!(b.next(&mut c, 1).is_none());
     for token in [2, 3] {
-        b.close(&c, 2);
+        b.close(&c, at(2));
         setup.props.max = Some(1000);
-        (c, _) = b.open(&setup, Rights::default(), token, 3);
+        (c, _) = b.open(&setup, Rights::default(), token, at(3));
         for first in [true, false] {
             b.stored(topic.clone(), record(42));
             let p = publish(&b.next(&mut c, 4).unwrap());
@@ -142,7 +149,7 @@ fn resume_respects_window_order_expiry_and_permissions() {
     let mut setup = connect();
     setup.props.receive = Some(8);
     setup.props.aliases = 4;
-    let (mut c, _) = b.open(&setup, Rights::default(), 1, 0);
+    let (mut c, _) = b.open(&setup, Rights::default(), 1, at(0));
     b.control(&c, Packet::Subscribe(1, None, vec![("#".into(), 1)]))
         .unwrap();
     for (i, path) in ["private", "expired", "temp", "temp"].iter().enumerate() {
@@ -155,12 +162,12 @@ fn resume_respects_window_order_expiry_and_permissions() {
         assert_eq!(sent.id, i as u16 + 1);
         assert_eq!(sent.topic.is_empty(), i == 3);
     }
-    b.close(&c, 2);
+    b.close(&c, at(2));
     let acl = Rights {
         subscribe: Some(vec!["b/temp".into(), "b/expired".into()]),
         publish: None,
     };
-    let (mut c, _) = b.open(&connect(), acl, 2, 4);
+    let (mut c, _) = b.open(&connect(), acl, 2, at(4));
     for id in [3, 4] {
         let retry = publish(&b.next(&mut c, 4).unwrap());
         assert_eq!((retry.flags, retry.id), (10, id));
@@ -178,7 +185,7 @@ fn large_payload_is_shared_and_backpressure_coalesces_unsent_updates() {
     let mut b = broker();
     let mut setup = connect();
     setup.props.receive = Some(8);
-    let (mut c, _) = b.open(&setup, Rights::default(), 1, 0);
+    let (mut c, _) = b.open(&setup, Rights::default(), 1, at(0));
     b.control(&c, Packet::Subscribe(1, None, vec![("#".into(), 1)]))
         .unwrap();
     let t = ([2; 16], "image".to_string());
@@ -205,15 +212,15 @@ fn large_payload_is_shared_and_backpressure_coalesces_unsent_updates() {
 fn exclusion_discards_pending_delivery_even_after_rejoin() {
     let mut b = broker();
     let setup = connect();
-    let (mut c, _) = b.open(&setup, Rights::default(), 1, 0);
+    let (mut c, _) = b.open(&setup, Rights::default(), 1, at(0));
     b.control(&c, Packet::Subscribe(1, None, vec![("#".into(), 1)]))
         .unwrap();
     b.stored(([2; 16], "temp".into()), record(7));
     assert!(b.next(&mut c, 1).is_some());
-    b.close(&c, 2);
+    b.close(&c, at(2));
     b.names.remove("a");
     b.prune(|_, _| false);
     b.names.insert("a".into(), [1; 16]);
-    let (mut c, _) = b.open(&setup, Rights::default(), 2, 3);
+    let (mut c, _) = b.open(&setup, Rights::default(), 2, at(3));
     assert!(b.next(&mut c, 4).is_none());
 }

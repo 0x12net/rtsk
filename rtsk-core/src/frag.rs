@@ -22,19 +22,19 @@ impl Assemblies {
     }
     pub fn push(&mut self, sender: Id, now: u64, m: &Msg) -> Check<Option<Vec<u8>>> {
         let Msg::Frag(_, _, h, n, off, chunk) = m else {
-            return Err("format");
+            return Err(Reason::Format);
         };
         let key = (sender, *h);
         let n = *n as usize;
         let off = *off as usize;
         if n > MAX_RECORD || off >= n || chunk.len() > n - off {
-            return Err("format");
+            return Err(Reason::Format);
         }
         if !self.0.contains_key(&key) {
             if self.0.keys().filter(|(a, _)| *a == sender).count() >= REASSEMBLY_PER_PEER
                 || self.bytes() + n + n.div_ceil(8) > REASSEMBLY_MAX
             {
-                return Err("reassembly");
+                return Err(Reason::Reassembly);
             }
             self.0.insert(
                 key,
@@ -48,7 +48,7 @@ impl Assemblies {
         }
         let a = self.0.get_mut(&key).unwrap();
         if a.data.len() != n {
-            return Err("format");
+            return Err(Reason::Format);
         }
         for (i, b) in (off..).zip(chunk) {
             if a.seen[i / 8] & (1 << (i % 8)) == 0 {
@@ -57,7 +57,7 @@ impl Assemblies {
                 a.data[i] = *b;
                 a.last = now
             } else if *b != a.data[i] {
-                return Err("format");
+                return Err(Reason::Format);
             }
         }
         if a.left > 0 {
@@ -65,7 +65,7 @@ impl Assemblies {
         }
         let data = self.0.remove(&key).unwrap().data;
         if hash(&data) != *h {
-            return Err("format");
+            return Err(Reason::Format);
         }
         Ok(Some(data))
     }
@@ -80,5 +80,5 @@ fn fragments() {
         f.push(h, 1, &m(0, b"ab".to_vec())),
         Ok(Some(b"abc".to_vec()))
     );
-    assert_eq!(f.push(h, 2, &m(0, b"bad".to_vec())), Err("format"));
+    assert_eq!(f.push(h, 2, &m(0, b"bad".to_vec())), Err(Reason::Format));
 }

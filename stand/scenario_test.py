@@ -1,8 +1,6 @@
 import tempfile
 import unittest
 from unittest.mock import patch
-from types import SimpleNamespace
-import stand
 from pathlib import Path
 import scenario
 import spoof
@@ -37,26 +35,14 @@ class Delivery(unittest.TestCase):
                 path.write_text(f"1500 n1/bench/0 1000 {tail}\n")
                 with self.assertRaises(RuntimeError):
                     scenario.latencies(path)
-            scenario.args.test="weak"
-            path.write_text("1500 n1/bench/5 1000 abc/bench/4 99\n")
-            self.assertEqual(scenario.latencies(path),{"n1/bench/5":.5})
+            path.write_text("1500 n1/bench/1 1000 abc/bench/1 1048400\n")
+            self.assertEqual(scenario.latencies(path),{"n1/bench/1":.5})
 
     def test_mixed_metrics(self):
         r=scenario.mixed_stats({"b":9000,"s":5,"t":6001},{"b"},{"s","t","u"})
         self.assertEqual((r["bulk_received"],r["small_received"],r["small_expected"]),(1,2,3))
         self.assertEqual((r["p50_ms"],r["p99_ms"],r["within_6s"]),(5,6001,1))
         self.assertIsNone(scenario.mixed_stats({},set(),{"s"})["p99_ms"])
-
-    def test_weak_memory_optional_peaks(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(stand.os.environ,{"WEAK_NODE":"2"}):
-            owner=stand.Owner.__new__(stand.Owner)
-            owner.cg=directory
-            node=SimpleNamespace(id=2,tag="2")
-            group=Path(owner.node_cg(node))
-            group.mkdir()
-            (group/"memory.max").write_text("67108864")
-            (group/"memory.swap.peak").write_text("123")
-            self.assertEqual(owner.memory_usage(node),{"max":67108864,"swap.peak":123})
 
     def test_convergence_needs_marks_and_digest(self):
         a={"summary":"h","marks":{"a":2}}
@@ -70,34 +56,50 @@ class Delivery(unittest.TestCase):
 class Spoof(unittest.TestCase):
     a, b, c = bytes([1])*16, bytes([2])*16, bytes([3])*16
 
-    def rec(self, sender, records, counter=5):
+    tag = bytes([7])*4
+
+    def rec(self, sender, records, counter=5, tag=None):
         body = b"".join(len(r).to_bytes(4, "big")+r for r in records)
-        return spoof.header(1, sender, 7, counter)+bytes(8)+body+bytes(16)
+        return spoof.header(1, sender, tag or self.tag, counter)+bytes(8)+body+bytes(16)
 
     def test_header_and_records(self):
         record = bytes(range(120))
         data = self.rec(self.a, [record, record[:114]])
-        self.assertEqual(spoof.head(data), (1, 1, self.a, 7, 5))
+        self.assertEqual(spoof.head(data), (1, 1, self.a, self.tag, 5))
         self.assertEqual(spoof.records(data), [record, record[:114]])
-        self.assertEqual(spoof.records(spoof.header(4, self.a, 1, 1)+bytes(32)), [])
+        self.assertEqual(spoof.records(spoof.header(4, self.a, self.tag, 1)+bytes(32)), [])
         self.assertIsNone(spoof.head(data[:29]))
 
     def test_expected_reason_follows_the_receiver(self):
         known = {self.a, self.b}
         body = spoof.bodies(bytes(120), [self.a])
         for kind in range(1, 8):
-            self.assertEqual(spoof.expected(spoof.forged(kind, self.a, body[kind]), known), "mac")
+            forged = spoof.forged(kind, self.a, body[kind])
+            self.assertEqual(spoof.expected(forged, known), "session")
+            self.assertEqual(spoof.expected(forged, known, current=True), "mac")
             self.assertEqual(spoof.expected(spoof.forged(kind, self.c, body[kind]), known), "member")
+        # INIT, RESP and CONF: fixed size and fields; an INIT is answered.
         self.assertEqual(spoof.expected(spoof.forged(8, self.a, body[8]), known), "format")
-        self.assertEqual(spoof.expected(spoof.forged(8, self.c, b""), known), "member")
-        self.assertIsNone(spoof.expected(spoof.forged(8, self.a, b""), known))
+        self.assertIsNone(spoof.expected(spoof.init(self.a), known))
+        self.assertEqual(spoof.expected(spoof.init(self.c), known), "member")
+        self.assertEqual(len(spoof.init(self.a)), spoof.HANDSHAKE)
+        for kind in (9, 10):
+            forged = spoof.forged(kind, self.a, body[kind])
+            self.assertEqual(len(forged), spoof.HANDSHAKE)
+            self.assertEqual(spoof.expected(forged, known), "replay")
+            self.assertEqual(spoof.expected(forged+bytes(1), known), "format")
+        self.assertEqual(spoof.expected(spoof.header(9, self.a, self.tag, 0)+bytes(48), known), "format")
+        self.assertEqual(spoof.expected(spoof.header(10, self.a, self.tag, 0)+bytes(48), known), "format")
         self.assertEqual(spoof.expected(spoof.forged(4, self.a, bytes(16), proto=2), known), "version")
-        self.assertEqual(spoof.expected(spoof.header(4, self.a, 1, 1)[:20], known), "format")
-        self.assertEqual(spoof.expected(spoof.header(9, self.a, 1, 1)+bytes(20), known), "format")
-        self.assertEqual(spoof.expected(spoof.header(4, self.a, 1, 1)+bytes(4), known), "format")
+        self.assertEqual(spoof.expected(spoof.header(4, self.a, self.tag, 1)[:20], known), "format")
+        self.assertEqual(spoof.expected(spoof.header(11, self.a, self.tag, 1)+bytes(20), known), "format")
+        self.assertEqual(spoof.expected(spoof.header(4, self.a, self.tag, 1)+bytes(4), known), "format")
+        self.assertEqual(spoof.expected(spoof.header(4, self.a, self.tag, 0)+bytes(32), known), "format")
         self.assertEqual(spoof.expected(b"", known), "format")
-        self.assertEqual(spoof.expected(self.rec(self.a, [bytes(120)]), known, True), "replay")
-        # A forgery is never valid HELLO-free: every type but HELLO carries a MAC.
+        rec = self.rec(self.a, [bytes(120)])
+        self.assertEqual(spoof.expected(rec, known, current=True, replayed=True), "replay")
+        # Across a restart the captured session is gone.
+        self.assertEqual(spoof.expected(rec, known, replayed=True), "session")
         self.assertEqual(len(spoof.forged(4, self.a, bytes(16))), 30+16+16)
 
     def test_ip_udp_checksums(self):
@@ -111,28 +113,38 @@ class Spoof(unittest.TestCase):
         fragment = packet[:6]+b"\x20\x00"+packet[8:]
         self.assertIsNone(spoof.ip_frame(bytes(12)+b"\x08\x00"+fragment))
 
-    def test_plan_spares_the_control_and_counts_every_datagram(self):
+    def test_plan_counts_every_datagram_and_reflection(self):
         ip = {1: "10.0.0.1", 2: "10.0.0.2", 3: "10.0.0.3"}
         member = {1: self.a, 2: self.b, 3: self.c}
         captured = [spoof.packet(ip[s], ip[t], self.rec(member[s], [bytes([s])*120]))
                     for s, t in [(1, 2), (2, 3), (3, 1)]]
-        captured.append(spoof.packet(ip[1], ip[3], spoof.forged(8, self.a, b"")))
-        packets, expect = spoof.plan(captured, ip, member, [2, 3], "10.0.0.9")
+        captured.append(spoof.packet(ip[1], ip[3], spoof.init(self.a)))
+        captured.append(spoof.packet(ip[3], ip[2], spoof.forged(9, self.c, bytes(32))))
+        evil = "10.0.0.9"
+        packets, expect, replies = spoof.plan(captured, ip, member, [2, 3], evil)
         self.assertNotIn(ip[1], {p["dst"] for p in packets})
-        self.assertEqual(sum(sum(e.values()) for e in expect.values()), len(packets))
-        # Two sources x 7 types; HELLO with a body and a short header from
-        # each, HELLO with a body from the attacker; one replay twice.
-        self.assertEqual(expect[2], {"mac": 14, "format": 5, "version": 2, "member": 8, "replay": 2})
+        counted = sum(sum(e.values()) for e in expect.values()) + replies
+        self.assertEqual(counted, len(packets))
+        # Node 2: from each of two sources 10 forged types in a random
+        # session and 7 in the captured one, a wrong version, a short header,
+        # an INIT with a nonzero tail; from the attacker 10 types under an
+        # unknown ID (the bad INIT is `format` first) and an INIT; the
+        # captured REC 1->2 and RESP 3->2 replayed twice each; and the RESP
+        # to the INIT it sent node 3 from its own address.
+        self.assertEqual(expect[2], {"session": 14, "mac": 14, "replay": 9, "format": 5,
+                                     "version": 2, "member": 10})
+        # The INITs from members' addresses come back to them as RESPs.
+        self.assertEqual(expect[1], {"replay": 3})
+        # The attacker gets a RESP for each INIT naming a member it sent:
+        # one per target and the captured INIT replayed from its address.
+        self.assertEqual(replies, 3)
         replays = [p for p in packets if p["data"] == captured[0]["data"]]
-        self.assertEqual({p["src"] for p in replays}, {ip[1], "10.0.0.9"})
-        # The REC forgery carries a record of a member other than the spoofed one.
-        for p in packets:
-            data = bytes.fromhex(p["data"])
-            head = spoof.head(data)
-            if p["src"] != "10.0.0.9" and head and head[1] == 1 and head[3] == 2**32-1:
-                self.assertNotEqual(spoof.records(data)[0][0], {v: k for k, v in member.items()}[head[2]])
+        self.assertEqual({p["src"] for p in replays}, {ip[1], evil})
+        # After node 1 restarted its captured sessions are gone.
+        _, after, _ = spoof.plan(captured, ip, member, [2, 3], evil, restarted={1})
+        self.assertEqual((after[2]["mac"], after[2]["session"]), (7, 14+7+2))
         with self.assertRaises(RuntimeError):
-            spoof.plan(captured[3:], ip, member, [2], "10.0.0.9")
+            spoof.plan(captured[3:], ip, member, [2], evil)
 
 
 if __name__ == "__main__":

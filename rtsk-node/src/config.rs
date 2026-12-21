@@ -1,6 +1,5 @@
 //! Strict YAML settings and selection of addresses to publish.
 use crate::{keys, mqtt};
-use rtsk_core::id::unhex;
 use serde::Deserialize;
 use std::{
     net::{IpAddr, SocketAddr},
@@ -29,17 +28,12 @@ pub struct Config {
     pub key: PathBuf,
     #[serde(default = "data")]
     pub data: PathBuf,
-    pub root_keys: Vec<String>,
     #[serde(default)]
     pub bootstrap: Vec<SocketAddr>,
     #[serde(default = "listen")]
     pub listen: Vec<SocketAddr>,
     #[serde(default)]
     pub advertise: Vec<SocketAddr>,
-    #[serde(default)]
-    pub prefer: Vec<String>,
-    #[serde(default = "mtu")]
-    pub mtu: usize,
     /// Removed: every datagram is authenticated; named only to refuse it.
     #[serde(default, deserialize_with = "present")]
     plain_network: bool,
@@ -58,9 +52,6 @@ fn data() -> PathBuf {
 }
 fn listen() -> Vec<SocketAddr> {
     vec!["[::]:7400".parse().unwrap()]
-}
-fn mtu() -> usize {
-    1200
 }
 fn period() -> Duration {
     Duration::from_secs(300)
@@ -81,22 +72,15 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     serde::de::IgnoredAny::deserialize(d)?;
     Ok(true)
 }
-fn network(c: &str) -> Option<(IpAddr, u8)> {
-    let (ip, bits) = c.split_once('/')?;
-    let ip: IpAddr = ip.parse().ok()?;
-    let n = bits.parse().ok()?;
-    (n <= if ip.is_ipv4() { 32 } else { 128 }).then_some((ip, n))
-}
-pub fn matches(ip: IpAddr, cidr: &str) -> bool {
-    match (ip, network(cidr)) {
-        (IpAddr::V4(a), Some((IpAddr::V4(b), n))) => {
-            (u32::from(a) ^ u32::from(b)).leading_zeros() >= n.into()
+/// An interface address a wildcard listener publishes: not loopback, not
+/// link-local.
+fn publishable(ip: IpAddr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !match ip {
+            IpAddr::V4(x) => x.is_link_local(),
+            IpAddr::V6(x) => x.is_unicast_link_local(),
         }
-        (IpAddr::V6(a), Some((IpAddr::V6(b), n))) => {
-            (u128::from(a) ^ u128::from(b)).leading_zeros() >= n.into()
-        }
-        _ => false,
-    }
 }
 impl Config {
     pub fn dual_stack(&self, addr: SocketAddr) -> bool {
@@ -122,22 +106,9 @@ impl Config {
             }
             for i in if_addrs::get_if_addrs().map_err(|e| e.to_string())? {
                 let ip = i.ip();
-                if !self.accepts_family(*a, ip) || ip.is_unspecified() {
-                    continue;
+                if self.accepts_family(*a, ip) && publishable(ip) {
+                    out.push(SocketAddr::new(ip, a.port()));
                 }
-                if self.prefer.is_empty() {
-                    if ip.is_loopback()
-                        || match ip {
-                            IpAddr::V4(x) => x.is_link_local(),
-                            IpAddr::V6(x) => x.is_unicast_link_local(),
-                        }
-                    {
-                        continue;
-                    }
-                } else if !self.prefer.iter().any(|s| matches(ip, s)) {
-                    continue;
-                }
-                out.push(SocketAddr::new(ip, a.port()));
             }
         }
         if out.is_empty() {
@@ -158,13 +129,6 @@ fn parse(bytes: &[u8]) -> Result<Config, String> {
                 .into(),
         );
     }
-    if !(1..=8).contains(&c.root_keys.len()) || c.root_keys.iter().any(|s| unhex::<32>(s).is_err())
-    {
-        return Err("invalid root_keys".into());
-    }
-    if !(576..=65000).contains(&c.mtu) {
-        return Err("mtu must be 576..65000".into());
-    }
     if c.listen.is_empty() {
         return Err("listen is empty".into());
     }
@@ -174,9 +138,6 @@ fn parse(bytes: &[u8]) -> Result<Config, String> {
         .any(|a| a.ip().is_unspecified())
     {
         return Err("unspecified bootstrap or advertise".into());
-    }
-    if c.prefer.iter().any(|s| network(s).is_none()) {
-        return Err("invalid prefer CIDR".into());
     }
     if !matches!(c.log.level.as_str(), "debug" | "info" | "warn" | "error")
         || !matches!(c.log.format.as_str(), "text" | "json")
@@ -197,7 +158,7 @@ mod tests {
     use super::*;
     #[test]
     fn wildcard_matches_socket_families() {
-        let mut c: Config = serde_json::from_str(r#"{"root_keys":[]}"#).unwrap();
+        let mut c: Config = serde_json::from_str("{}").unwrap();
         let wildcard = c.listen[0];
         let v4 = "10.0.0.1".parse().unwrap();
         assert!(c.accepts_family(wildcard, v4));
@@ -207,15 +168,12 @@ mod tests {
     }
     #[test]
     fn strict() {
-        let good = format!("root_keys: ['{}']\n", "ab".repeat(32));
+        let good = "log: {level: info}\n";
         assert!(parse(good.as_bytes()).is_ok());
         for bad in [
             "unknown: true",
-            "mtu: 575",
-            "mtu: 65001",
             "listen: []",
             "advertise: ['0.0.0.0:1']",
-            "prefer: [bad]",
             "snapshot_period: 2d",
             "log: {format: XML}",
             "plain_network: false",
@@ -225,7 +183,30 @@ mod tests {
         }
         let removed = parse(format!("{good}plain_network: true\n").as_bytes());
         assert!(removed.is_err_and(|e| e.starts_with("plain_network was removed")));
-        assert!(matches("fd00::12".parse().unwrap(), "fd00::/8"));
+        // The datagram size comes from the route MTU.
+        let mtu = parse(format!("{good}mtu: 1200\n").as_bytes());
+        assert!(mtu.is_err_and(|e| e.contains("unknown field `mtu`")));
+        let prefer = parse(format!("{good}prefer: ['10.0.0.0/8']\n").as_bytes());
+        assert!(prefer.is_err_and(|e| e.contains("unknown field `prefer`")));
+        // The trusted roots live in the trust file only.
+        let roots = parse(format!("{good}root_keys: ['{}']\n", "ab".repeat(32)).as_bytes());
+        assert!(roots.is_err_and(|e| e.contains("unknown field `root_keys`")));
+    }
+    #[test]
+    fn wildcard_skips_loopback_and_link_local() {
+        for ip in [
+            "127.0.0.1",
+            "169.254.1.1",
+            "::1",
+            "fe80::1",
+            "0.0.0.0",
+            "::",
+        ] {
+            assert!(!publishable(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["10.0.0.1", "192.0.2.1", "fd00::1", "2001:db8::1"] {
+            assert!(publishable(ip.parse().unwrap()), "{ip}");
+        }
     }
     proptest::proptest! {#[test]fn arbitrary(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..4096)){let _=parse(&bytes);}}
 }

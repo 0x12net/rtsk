@@ -24,14 +24,15 @@ context between them.
 3. Tests, then code; then docs where the task changes a rationale,
    decision or wire format.
 4. Inner loop: `cargo test -p <crate>`. Then `scripts/check.sh` (must end with
-   success); run the heavy tests the task names.
+   success). Write or update the heavy tests and stand scenarios the task
+   names, but do not run `--heavy` or the stand: they run when the block
+   closes.
 5. `git add -A && git commit` with subject `block N.M: <summary>` and a body
    listing changes and checks.
 
 ## Limits
 
-- No single command longer than 15 minutes except a heavy test the task
-  names.
+- No single command longer than 15 minutes.
 - Three attempts at the same failure without progress: stop and report.
 
 ## Report after each task (at most 12 lines, English)

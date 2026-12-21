@@ -191,6 +191,11 @@ fn install(bytes: &[u8], config: &Path, key: Option<PathBuf>) -> Result<(), Stri
         .iter()
         .find(|x| x.name == p.name)
         .ok_or("name not in manifest")?;
+    let trusted = crate::trust::encode(&p.root_keys, &raw)?;
+    if config.try_exists().map_err(|e| e.to_string())? {
+        return readmit(config, key, &p, &node.key, &trusted)
+            .map(|()| println!("network {}\nname {}", m.network, node.name));
+    }
     let dir = config.parent().unwrap_or(Path::new("."));
     let path = key.unwrap_or_else(|| dir.join("node.key"));
     let data = dir.join("data");
@@ -204,7 +209,6 @@ fn install(bytes: &[u8], config: &Path, key: Option<PathBuf>) -> Result<(), Stri
     let settings = serde_json::json!({
         "key": path,
         "data": data,
-        "root_keys": m.root_keys,
         "bootstrap": p.bootstrap
     });
     let yaml = yaml_serde::to_string(&settings).map_err(|e| e.to_string())?;
@@ -212,17 +216,9 @@ fn install(bytes: &[u8], config: &Path, key: Option<PathBuf>) -> Result<(), Stri
     let lock = fs::File::open(&data).map_err(|e| e.to_string())?;
     lock.try_lock()
         .map_err(|e| format!("data directory lock: {e}"))?;
-    if config.try_exists().map_err(|e| e.to_string())? {
-        return Err("existing config".into());
-    }
-    let manifest = data.join("manifest");
-    if manifest.try_exists().map_err(|e| e.to_string())?
-        && keys::limited(&manifest, SIGNED_MAX)? != raw
-    {
-        return Err("existing manifest differs from invitation".into());
-    }
+    let trust = data.join(crate::trust::FILE);
     let mut paths = std::collections::BTreeSet::new();
-    for file in [config, &path, &data.join("manifest")] {
+    for file in [config, &path, &trust] {
         let file = std::path::absolute(file).map_err(|e| e.to_string())?;
         let parent = file
             .parent()
@@ -238,14 +234,55 @@ fn install(bytes: &[u8], config: &Path, key: Option<PathBuf>) -> Result<(), Stri
         let seed = format!("{}\n", hex(&secret.to_bytes()));
         publish(&path, seed.as_bytes(), true)?;
     }
-    publish(&manifest, &raw, true)?;
+    publish(&trust, &trusted, true)?;
     publish(config, yaml.as_bytes(), false)?;
     println!("network {}\nname {}", m.network, node.name);
     Ok(())
 }
 
+/// Join again with an existing config, as after a removal: the key the
+/// config names must be the invite's, and the trust file in its data
+/// directory is replaced from the invite whatever it held (the operator's
+/// explicit action: no rollback floor applies). The config, key, snapshot
+/// and seq file stay. The node must be stopped (the data directory lock).
+fn readmit(
+    config: &Path,
+    key: Option<PathBuf>,
+    p: &Plain,
+    member: &str,
+    trusted: &[u8],
+) -> Result<(), String> {
+    let c = crate::config::load(config)?;
+    let same = |k: &Path| fs::canonicalize(k).ok() == fs::canonicalize(&c.key).ok();
+    if key.is_some_and(|k| !same(&k)) {
+        return Err(format!("existing config uses key {}", c.key.display()));
+    }
+    let secret = keys::read(&c.key)?;
+    if hex(secret.verifying_key().as_bytes()) != member
+        || (p.key.as_ref()).is_some_and(|k| unhex::<32>(k) != Ok(secret.to_bytes()))
+    {
+        return Err("key mismatch".into());
+    }
+    fs::create_dir_all(&c.data).map_err(|e| e.to_string())?;
+    let lock = fs::File::open(&c.data).map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|e| format!("data directory lock: {e}"))?;
+    let trust = c.data.join(crate::trust::FILE);
+    let temp = c
+        .data
+        .join(format!(".join-{}", hex(&keys::random::<16>()?)));
+    keys::create(&temp, trusted)?;
+    if let Err(e) = fs::rename(&temp, &trust) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("{}: {e}", trust.display()));
+    }
+    fs::File::open(&c.data)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| e.to_string())
+}
+
 // The config is the commit point. An interrupted join may leave only a
-// complete key or manifest, which a matching retry can safely reuse.
+// complete key or trust file, which a matching retry can safely reuse.
 fn publish(path: &Path, bytes: &[u8], resume: bool) -> Result<(), String> {
     let dir = std::path::absolute(path).map_err(|e| e.to_string())?;
     let parent = dir.parent().ok_or("missing parent")?;
@@ -285,7 +322,7 @@ mod tests {
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
     }
     #[test]
-    fn resume_join_after_key_or_manifest() {
+    fn resume_join_after_key_or_trust_file() {
         let root = SigningKey::from_bytes(&[11; 32]);
         let node = SigningKey::from_bytes(&[12; 32]);
         let m: Manifest = serde_json::from_value(serde_json::json!({
@@ -310,16 +347,81 @@ mod tests {
             let data = dir.path().join("data");
             let key = dir.path().join("node.key");
             keys::save(&key, &node).unwrap();
+            let trusted =
+                crate::trust::encode(&[hex(root.verifying_key().as_bytes())], &raw).unwrap();
             if after_manifest {
                 fs::create_dir(&data).unwrap();
-                keys::create(&data.join("manifest"), &raw).unwrap();
+                keys::create(&data.join(crate::trust::FILE), &trusted).unwrap();
             }
             install(&plain, &config, None).unwrap();
             assert_eq!(keys::read(&key).unwrap(), node);
-            assert_eq!(fs::read(data.join("manifest")).unwrap(), raw);
+            // Join writes the trust file from the invite's roots and manifest.
+            assert_eq!(fs::read(data.join(crate::trust::FILE)).unwrap(), trusted);
+            assert_eq!(crate::trust::read(&data).unwrap().1, raw);
             assert!(crate::config::load(&config).is_ok());
-            assert!(install(&plain, &config, None).is_err());
+            // Joining again keeps the config and rewrites the same trust.
+            install(&plain, &config, None).unwrap();
+            assert_eq!(fs::read(data.join(crate::trust::FILE)).unwrap(), trusted);
         }
+    }
+    /// Readmission: with the config in place a new invite for the same key
+    /// replaces the trust file, whatever serial it held, and keeps the
+    /// config; an invite for another key changes nothing.
+    #[test]
+    fn join_again_replaces_trust_and_keeps_config() {
+        let root = SigningKey::from_bytes(&[11; 32]);
+        let invite = |serial: u64, node: &SigningKey, seed: bool| {
+            let m: Manifest = serde_json::from_value(serde_json::json!({
+                "v":1, "network":"demo", "serial":serial,
+                "root_keys":[hex(root.verifying_key().as_bytes())],
+                "nodes":[{"key":hex(node.verifying_key().as_bytes()),"name":"sensor"}]
+            }))
+            .unwrap();
+            let raw = m.sign(&root).unwrap();
+            let plain = serde_json::to_vec(&Plain {
+                v: 1,
+                name: "sensor".into(),
+                root_keys: m.root_keys.clone(),
+                bootstrap: vec!["127.0.0.1:7400".parse().unwrap()],
+                manifest: STANDARD.encode(&raw),
+                key: seed.then(|| hex(&node.to_bytes())),
+            })
+            .unwrap();
+            (plain, crate::trust::encode(&m.root_keys, &raw).unwrap())
+        };
+        let node = SigningKey::from_bytes(&[12; 32]);
+        let other = SigningKey::from_bytes(&[13; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("rtsk.yaml");
+        let data = dir.path().join("data");
+        let trust = || fs::read(data.join(crate::trust::FILE)).unwrap();
+        install(&invite(5, &node, true).0, &config, None).unwrap();
+        // Local settings the operator added, and node state.
+        let mut yaml = fs::read_to_string(&config).unwrap();
+        yaml.push_str("snapshot_period: 10m\n");
+        fs::write(&config, &yaml).unwrap();
+        fs::write(data.join("seq"), b"1024\n").unwrap();
+        for serial in [7, 2] {
+            let (plain, trusted) = invite(serial, &node, serial == 7);
+            install(&plain, &config, None).unwrap();
+            assert_eq!(trust(), trusted);
+        }
+        assert_eq!(fs::read_to_string(&config).unwrap(), yaml);
+        assert_eq!(fs::read(data.join("seq")).unwrap(), b"1024\n");
+        let before = trust();
+        for (plain, key) in [
+            (invite(9, &other, false).0, None),
+            (invite(9, &other, true).0, None),
+            (invite(9, &node, false).0, Some(dir.path().join("x.key"))),
+        ] {
+            assert!(install(&plain, &config, key).is_err());
+        }
+        assert_eq!(trust(), before);
+        let names: Vec<_> = fs::read_dir(&data)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
     }
     #[test]
     fn roundtrip() {

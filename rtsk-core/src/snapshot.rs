@@ -1,10 +1,7 @@
-//! Portable state without transport state or private keys.
-use crate::{
-    consts::*,
-    db::{Db, Topic},
-    id::*,
-    record::*,
-};
+//! Portable state without transport state or private keys. The manifest
+//! lives in the trust file of the host, so a snapshot is read into a base
+//! built from it.
+use crate::{consts::*, db::Db, id::*, record::*};
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write as Sink},
@@ -15,10 +12,9 @@ const HEADER: &[u8] = b"RTSKSNAP\x01";
 
 /// Immutable view for a background writer. Only metadata is copied.
 pub struct Snapshot {
+    wall: u64,
     marks: BTreeMap<Id, u64>,
     records: Vec<(Arc<[u8]>, Option<u64>)>,
-    applied: BTreeMap<Topic, u64>,
-    epochs: Vec<(Id, (u32, u64))>,
 }
 impl Snapshot {
     pub fn encode(&self, mut sink: impl Sink) -> io::Result<()> {
@@ -28,6 +24,7 @@ impl Snapshot {
             sink.write_all(bytes)
         };
         put(HEADER)?;
+        put(&self.wall.to_be_bytes())?;
         put(&(self.marks.len() as u32).to_be_bytes())?;
         for (a, w) in &self.marks {
             put(a)?;
@@ -41,19 +38,6 @@ impl Snapshot {
                 put(&s.to_be_bytes())?;
             }
         }
-        put(&(self.applied.len() as u32).to_be_bytes())?;
-        for ((a, p), s) in &self.applied {
-            put(a)?;
-            put(&(p.len() as u16).to_be_bytes())?;
-            put(p.as_bytes())?;
-            put(&s.to_be_bytes())?;
-        }
-        put(&(self.epochs.len() as u32).to_be_bytes())?;
-        for (a, (e, c)) in &self.epochs {
-            put(a)?;
-            put(&e.to_be_bytes())?;
-            put(&c.to_be_bytes())?;
-        }
         sink.write_all(hash.finalize().as_bytes())
     }
 }
@@ -63,7 +47,7 @@ struct Input<R> {
 }
 impl<R: Read> Input<R> {
     fn read(&mut self, b: &mut [u8]) -> Check<()> {
-        self.src.read_exact(b).map_err(|_| "truncated snapshot")?;
+        self.src.read_exact(b).map_err(|_| Reason::Truncated)?;
         self.hash.update(b);
         Ok(())
     }
@@ -81,24 +65,25 @@ impl<R: Read> Input<R> {
     fn record(&mut self, buf: &mut Vec<u8>) -> Check<()> {
         let n = self.int()? as usize;
         if n > MAX_RECORD {
-            return Err("format");
+            return Err(Reason::Format);
         }
         buf.resize(n, 0);
         self.read(buf)
     }
     fn finish(mut self) -> Check<()> {
         let mut sum = [0; 32];
-        self.src.read_exact(&mut sum).map_err(|_| "checksum")?;
+        self.src
+            .read_exact(&mut sum)
+            .map_err(|_| Reason::Checksum)?;
         if self.hash.finalize().as_bytes() != &sum || !matches!(self.src.read(&mut [0]), Ok(0)) {
-            return Err("checksum");
+            return Err(Reason::Checksum);
         }
         Ok(())
     }
 }
 impl Db {
     pub fn snapshot_view(&self) -> Snapshot {
-        let mut records = Vec::with_capacity(self.records.len() + 1);
-        records.push((self.signed.raw.clone(), None));
+        let mut records = Vec::with_capacity(self.records.len());
         for (a, index) in &self.index {
             for path in index.values() {
                 let r = &self.records[&(*a, path.clone())];
@@ -107,14 +92,9 @@ impl Db {
             }
         }
         Snapshot {
+            wall: self.wall,
             marks: self.marks.clone(),
             records,
-            applied: self.applied.clone(),
-            // Only current members: the list stays within the manifest.
-            epochs: (self.epochs.iter())
-                .filter(|(a, _)| self.members.contains_key(*a) && **a != self.own)
-                .map(|(a, e)| (*a, *e))
-                .collect(),
         }
     }
     pub fn snapshot(&self) -> Vec<u8> {
@@ -124,34 +104,38 @@ impl Db {
             .expect("Vec accepts all bytes");
         bytes
     }
-    pub fn restore(own: Id, b: &[u8], roots: &[String]) -> Check<Self> {
-        Self::decode_snapshot(own, b, roots)
+    /// Read a snapshot into this base, which holds the installed manifest
+    /// and nothing else.
+    pub fn restore(self, b: &[u8]) -> Check<Self> {
+        self.decode_snapshot(b)
     }
-    pub fn decode_snapshot(own: Id, src: impl Read, roots: &[String]) -> Check<Self> {
+    pub fn decode_snapshot(mut self, src: impl Read) -> Check<Self> {
+        let own = self.own;
+        let d = &mut self;
         let mut r = Input {
             src,
             hash: blake3::Hasher::new(),
         };
         if r.array::<9>()? != HEADER {
-            return Err("format");
+            return Err(Reason::Format);
         }
+        let wall = r.long()?;
         let n = r.int()?;
         if n > 258 {
-            return Err("format");
+            return Err(Reason::Format);
         }
         let mut marks = std::collections::BTreeMap::new();
         for _ in 0..n {
             marks.insert(r.array()?, r.long()?);
         }
         let count = r.int()?;
-        if count == 0 || count as usize > 1 + 250 * (QUOTA_TOPICS + RESERVE_TOPICS) {
-            return Err("format");
+        if count as usize > 250 * (QUOTA_TOPICS + RESERVE_TOPICS) {
+            return Err(Reason::Format);
         }
         let mut buf = vec![];
-        r.record(&mut buf)?;
-        let mut d = Self::new(own, &buf, roots)?;
+        d.wall = wall;
         for (a, w) in marks {
-            if d.members.contains_key(&a) && d.active()
+            if d.members.contains_key(&a)
                 || d.manifest
                     .root_keys
                     .iter()
@@ -160,7 +144,7 @@ impl Db {
                 d.marks.insert(a, w);
             }
         }
-        for _ in 1..count {
+        for _ in 0..count {
             r.record(&mut buf)?;
             let record = Record::parse(&buf)?;
             if record.author == own {
@@ -169,104 +153,64 @@ impl Db {
                     d.shadow.insert(record.path.clone(), shadow);
                 }
             }
-            if d.active() && d.members.contains_key(&record.author) {
+            if d.members.contains_key(&record.author) {
                 d.store(record, None)?
             }
         }
-        for _ in 0..r.int()? {
-            let a = r.array()?;
-            let len = u16::from_be_bytes(r.array()?) as usize;
-            if len > 255 {
-                return Err("format");
-            }
-            buf.resize(len, 0);
-            r.read(&mut buf)?;
-            let p = std::str::from_utf8(&buf).map_err(|_| "format")?;
-            let s = r.long()?;
-            if !valid_path(p, false) {
-                return Err("format");
-            }
-            if d.active() && d.members.contains_key(&a) {
-                let x = d.applied.entry((a, p.into())).or_default();
-                *x = (*x).max(s)
-            }
-        }
-        let n = r.int()?;
-        if n > 250 {
-            return Err("format");
-        }
-        for _ in 0..n {
-            let a = r.array()?;
-            let e = u32::from_be_bytes(r.array()?);
-            let c = u64::from_be_bytes(r.array()?);
-            // Kept also while excluded: the node still takes manifests
-            // from members and needs their replay state.
-            if d.members.contains_key(&a) && a != own {
-                d.epochs.insert(a, (e, c));
-            }
-        }
         r.finish()?;
-        Ok(d)
+        Ok(self)
     }
-    pub fn initialize_seq(&mut self, bound: u64, now: u64) {
+    /// The next own sequence: above every own one held and at least the
+    /// saved bound. Without a seq file (`bound` zero) the node continues
+    /// SEQ_GAP above the highest own sequence seen once its startup window
+    /// closes (`Node::settle`).
+    pub fn initialize_seq(&mut self, bound: u64) {
         let high = self
             .index
             .get(&self.own)
             .and_then(|i| i.last_key_value())
             .map_or(0, |(s, _)| *s)
             .max(self.mark(self.own));
-        self.next = high
-            .saturating_add(1)
-            .max(if bound == 0 { now } else { bound });
+        self.next = high.saturating_add(1).max(bound);
         self.bound = self.next;
     }
     pub fn reserve(&self) -> Check<u64> {
-        self.next.checked_add(SEQ_BLOCK).ok_or("sequence exhausted")
+        self.next.checked_add(SEQ_BLOCK).ok_or(Reason::Exhausted)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::tests::*;
+    /// A base with the same manifest and nothing else, as the host builds
+    /// from its trust file.
+    fn base(d: &Db) -> Db {
+        Db::new(d.own, &d.signed.raw, &d.manifest.root_keys).unwrap()
+    }
     #[test]
     fn round_trip() {
         let (mut d, k) = fixture();
         d.accept(rec(&k, 1, "a", 10), 1).unwrap();
         d.accept(rec(&k, 2, "a", 4), 1).unwrap();
-        d.applied.insert((d.own, "b".into()), 4);
-        // An outsider's epoch and the own one are not kept; a member's
-        // survives (node_tests: a_restored_node_keeps_peer_epochs).
-        d.epochs.insert([7; 16], (5, 1));
-        d.epochs.insert(d.own, (6, 1));
+        // The wall time follows the header: the clock floor of the next start.
+        d.wall = 0x0102_0304;
         let mut b = d.snapshot();
-        let mut copy = Db::restore(d.own, &b, &d.manifest.root_keys).unwrap();
-        assert!(copy.epochs.is_empty());
+        let mut copy = base(&d).restore(&b).unwrap();
+        assert_eq!(copy.wall, 0x0102_0304);
+        assert_eq!(b[9..17], 0x0102_0304u64.to_be_bytes());
         assert_eq!(b, copy.snapshot());
-        copy.initialize_seq(0, 1);
+        copy.initialize_seq(0);
         assert_eq!(copy.next, 3);
         assert_eq!(copy.reserve(), Ok(1027));
         b[4] ^= 1;
-        assert!(Db::restore(d.own, &b, &d.manifest.root_keys).is_err());
-        // Peer epochs are counted entries id:16 epoch:4 counter:8 before the
-        // checksum.
+        assert!(base(&d).restore(&b).is_err());
+        // The checksum follows the records: no transport state.
         b[4] ^= 1;
         let end = b.len() - 32;
-        assert_eq!(b[end - 4..end], [0; 4]);
-        let mut more = b[..end - 4].to_vec();
-        more.extend(1u32.to_be_bytes());
-        more.extend([7; 16]);
-        more.extend(9u32.to_be_bytes());
-        more.extend(3u64.to_be_bytes());
+        let mut more = b[..end].to_vec();
+        more.extend(0u32.to_be_bytes());
         more.extend(blake3::hash(&more).as_bytes());
-        let copy = Db::restore(d.own, &more, &d.manifest.root_keys).unwrap();
-        assert!(copy.epochs.is_empty());
-        let mut many = b[..end - 4].to_vec();
-        many.extend(251u32.to_be_bytes());
-        many.extend(blake3::hash(&many).as_bytes());
-        assert_eq!(
-            Db::restore(d.own, &many, &d.manifest.root_keys).err(),
-            Some("format")
-        );
+        assert_eq!(base(&d).restore(&more).err(), Some(Reason::Checksum));
     }
     #[test]
     fn frozen_view_and_stream_boundaries() {
@@ -278,15 +222,14 @@ mod tests {
         let mut bytes = vec![];
         view.encode(&mut bytes).unwrap();
         assert_eq!(bytes, original);
-        let roots = &d.manifest.root_keys;
         let stream = std::io::BufReader::with_capacity(3, bytes.as_slice());
-        let copy = Db::decode_snapshot(d.own, stream, roots).unwrap();
+        let copy = base(&d).decode_snapshot(stream).unwrap();
         assert_eq!(copy.snapshot(), original);
         for n in [0, 9, bytes.len() / 2, bytes.len() - 1] {
-            assert!(Db::restore(d.own, &bytes[..n], roots).is_err());
+            assert!(base(&d).restore(&bytes[..n]).is_err());
         }
         bytes.push(0);
-        assert!(Db::restore(d.own, &bytes, roots).is_err());
+        assert!(base(&d).restore(&bytes).is_err());
     }
-    proptest::proptest! {#[test]fn fuzz(t in proptest::collection::vec(proptest::prelude::any::<u8>(),0..2048)){let mut b=HEADER.to_vec();b.extend(t);b.extend(blake3::hash(&b).as_bytes());let _=Db::restore([0;16],&b,&[]);}}
+    proptest::proptest! {#[test]fn fuzz(t in proptest::collection::vec(proptest::prelude::any::<u8>(),0..2048)){let mut b=HEADER.to_vec();b.extend(t);b.extend(blake3::hash(&b).as_bytes());let _=fixture().0.restore(&b);}}
 }

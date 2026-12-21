@@ -14,3 +14,8 @@ rtsk-admin/
 /.claude/settings.local.json
 /.claude/worktrees/
 /.claude/scheduled_tasks.lock
+
+# Fuzzing: corpora are generated (scripts/fuzz.sh), crashes stay local
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/

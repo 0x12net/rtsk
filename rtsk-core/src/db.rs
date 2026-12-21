@@ -2,14 +2,13 @@
 use crate::{consts::*, id::*, manifest::*, record::*};
 use std::collections::{BTreeMap, HashMap};
 pub type Topic = (Id, String);
+/// A `_node` value: exactly these fields.
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Status {
     pub addr: Vec<std::net::SocketAddr>,
-    pub at: u64,
-    /// The sender's configured MTU. Anything but an integer in
-    /// MTU_MIN..=MTU_MAX counts as none.
-    #[serde(default)]
-    pub mtu: serde_json::Value,
+    pub version: String,
+    pub manifest: u64,
 }
 pub struct Db {
     pub own: Id,
@@ -19,12 +18,11 @@ pub struct Db {
     pub records: HashMap<Topic, Record>,
     pub index: BTreeMap<Id, BTreeMap<u64, String>>,
     pub members: BTreeMap<Id, Member>,
-    pub applied: BTreeMap<Topic, u64>,
     pub shadow: BTreeMap<String, u64>,
-    /// Highest epoch and counter seen per member, kept in the snapshot so
-    /// that a restarted node still refuses lower ones (D-17).
-    pub epochs: BTreeMap<Id, (u32, u64)>,
     pub clones: u64,
+    /// Unix seconds of the system clock, never below the clock floor; the
+    /// snapshot keeps it as the floor of the next start.
+    pub wall: u64,
     pub next: u64,
     pub bound: u64,
 }
@@ -41,17 +39,13 @@ impl Db {
             index: Default::default(),
             members: Default::default(),
             shadow: Default::default(),
-            applied: Default::default(),
-            epochs: Default::default(),
             clones: 0,
+            wall: 0,
             next: 1,
             bound: 1,
         };
         db.refresh();
         Ok(db)
-    }
-    pub fn active(&self) -> bool {
-        self.members.contains_key(&self.own)
     }
     pub fn mark(&self, a: Id) -> u64 {
         self.marks.get(&a).copied().unwrap_or(0)
@@ -66,8 +60,7 @@ impl Db {
             .iter()
             .map(|m| (m.id(), m.clone()))
             .collect();
-        let active = self.active();
-        let keep = |a: &Id| active && self.members.contains_key(a);
+        let keep = |a: &Id| self.members.contains_key(a);
         self.index.retain(|a, _| keep(a));
         self.records.retain(|(a, _), _| keep(a));
         self.marks.retain(|a, _| {
@@ -78,12 +71,6 @@ impl Db {
                     .iter()
                     .any(|k| unhex(k).is_ok_and(|b| id(&b) == *a))
         });
-        self.applied.retain(|(a, _), _| keep(a));
-        let members = &self.members;
-        self.epochs.retain(|a, _| members.contains_key(a));
-        if !active {
-            self.shadow.clear()
-        }
         self.marks.insert(self.signed.author, self.signed.seq);
     }
     pub fn install(&mut self, r: Record) -> Check<()> {
@@ -91,7 +78,7 @@ impl Db {
         if m.serial < self.manifest.serial
             || m.serial == self.manifest.serial && r.hash >= self.signed.hash
         {
-            return Err("stale");
+            return Err(Reason::Stale);
         }
         self.manifest = m;
         self.signed = r;
@@ -122,7 +109,11 @@ impl Db {
         let prev = r.prev;
         let seq = r.seq;
         let result = self.store(r, Some(now));
-        if matches!(result, Ok(()) | Err("dup" | "stale" | "expired")) && self.mark(a) == prev {
+        if matches!(
+            result,
+            Ok(()) | Err(Reason::Dup | Reason::Stale | Reason::Expired)
+        ) && self.mark(a) == prev
+        {
             self.advance(a, seq)
         }
         result
@@ -131,26 +122,26 @@ impl Db {
         let a = r.author;
         let t = (a, r.path.clone());
         let own = a == self.own;
-        if !self.active() || r.path == "_manifest" {
-            return Err("member");
+        if r.path == "_manifest" {
+            return Err(Reason::Member);
         }
-        let member = self.members.get(&a).ok_or("member")?;
+        let member = self.members.get(&a).ok_or(Reason::Member)?;
         let old = self.records.get(&t);
         if old.is_some_and(|o| o.hash == r.hash) {
-            return Err("dup");
+            return Err(Reason::Dup);
         }
         if let Some(now) = now {
             if !r.verify(&unhex(&member.key).unwrap()) {
-                return Err("sig");
+                return Err(Reason::Sig);
             }
             if r.expires == 0 {
-                return Err("format");
+                return Err(Reason::Format);
             }
             if r.expires > now.saturating_add(TTL_MAX + CLOCK_SKEW) {
-                return Err("future");
+                return Err(Reason::Future);
             }
             if r.expires <= now {
-                return Err("expired");
+                return Err(Reason::Expired);
             }
             // Below the watermark every current record is present, so a record
             // for an absent topic was superseded, expired or purged (D-08).
@@ -161,22 +152,19 @@ impl Db {
                 && r.seq <= self.mark(a)
                 && self.index.get(&a).is_none_or(|i| !i.contains_key(&r.seq))
             {
-                return Err("stale");
+                return Err(Reason::Stale);
             }
             if r.path == "_node" {
                 // Status lies outside the topic quota, so it has its own limits (D-05).
                 if r.value().len() > NODE_MAX {
-                    return Err("format");
+                    return Err(Reason::Format);
                 }
-                let data: Status = serde_json::from_slice(r.value()).map_err(|_| "format")?;
+                let data: Status = serde_json::from_slice(r.value()).map_err(|_| Reason::Format)?;
                 if data.addr.is_empty()
                     || data.addr.len() > NODE_ADDRS
                     || data.addr.iter().any(|x| x.ip().is_unspecified())
                 {
-                    return Err("format");
-                }
-                if data.at > now.saturating_add(CLOCK_SKEW) {
-                    return Err("future");
+                    return Err(Reason::Format);
                 }
             }
         }
@@ -184,14 +172,14 @@ impl Db {
         if let Some(p) = self.index.get(&a).and_then(|i| i.get(&r.seq)) {
             self.clones += 1;
             if self.get(a, p).unwrap().hash < r.hash {
-                return Err("stale");
+                return Err(Reason::Stale);
             }
             if p != &r.path {
                 conflict = Some((a, p.clone()))
             }
         }
         if old.is_some_and(|o| o.seq > r.seq) {
-            return Err("stale");
+            return Err(Reason::Stale);
         }
         if r.path != "_node" {
             let mut count = 1;
@@ -205,18 +193,12 @@ impl Db {
                 }
             }
             if count > QUOTA_TOPICS || size > QUOTA_BYTES {
-                return Err("quota");
+                return Err(Reason::Quota);
             }
         }
-        if own {
-            if let Some(o) = old {
-                let s = self.shadow.entry(r.path.clone()).or_default();
-                *s = (*s).max(o.expires)
-            }
-            if let Some((from, seq)) = source(r.props())? {
-                let x = self.applied.entry((from, r.path.clone())).or_default();
-                *x = (*x).max(seq)
-            }
+        if own && let Some(o) = old {
+            let s = self.shadow.entry(r.path.clone()).or_default();
+            *s = (*s).max(o.expires)
         }
         if let Some(other) = conflict {
             self.remove(&other)
@@ -249,12 +231,6 @@ impl Db {
             }
             self.remove(&t)
         }
-        // Unresolved sequence gaps still need the per-path replay guard.
-        let prefix = format!("_to/{}/", hex(&self.own));
-        self.applied.retain(|(a, path), seq| {
-            *seq > self.marks.get(a).copied().unwrap_or(0)
-                || self.records.contains_key(&(*a, format!("{prefix}{path}")))
-        });
         shadows
     }
 }
@@ -302,12 +278,15 @@ pub(crate) mod tests {
     fn progress() {
         let (mut d, k) = fixture();
         d.accept(rec(&k, 3, "a", 20), 5).unwrap();
-        assert_eq!(d.accept(rec(&k, 1, "a", 21), 5), Err("stale"));
-        assert_eq!(d.accept(rec(&k, 2, "b", 1), 5), Err("expired"));
+        assert_eq!(d.accept(rec(&k, 1, "a", 21), 5), Err(Reason::Stale));
+        assert_eq!(d.accept(rec(&k, 2, "b", 1), 5), Err(Reason::Expired));
         assert_eq!(d.mark(d.own), 3);
-        assert_eq!(d.accept(rec(&k, 3, "a", 20), 5), Err("dup"));
-        assert_eq!(d.accept(rec(&k, 4, "a", TTL_MAX + 1000), 5), Err("future"));
-        assert_eq!(d.accept(rec(&k, 4, "a", 0), 5), Err("format"));
+        assert_eq!(d.accept(rec(&k, 3, "a", 20), 5), Err(Reason::Dup));
+        assert_eq!(
+            d.accept(rec(&k, 4, "a", TTL_MAX + 1000), 5),
+            Err(Reason::Future)
+        );
+        assert_eq!(d.accept(rec(&k, 4, "a", 0), 5), Err(Reason::Format));
         d.accept(rec(&k, 4, "a", 10), 5).unwrap();
         assert_eq!(d.gc(10), vec![("a".into(), 20)]);
     }
@@ -317,14 +296,20 @@ pub(crate) mod tests {
         let mut r = rec(&k, 1, "a", 3);
         let mut bytes = r.raw.to_vec();
         *bytes.last_mut().unwrap() ^= 1;
-        assert_eq!(d.accept(Record::parse(&bytes).unwrap(), 1), Err("sig"));
+        assert_eq!(
+            d.accept(Record::parse(&bytes).unwrap(), 1),
+            Err(Reason::Sig)
+        );
         r.author = [0; 16];
-        assert_eq!(d.accept(r, 1), Err("member"));
-        assert_eq!(d.install(d.signed.clone()), Err("stale"));
-        assert!(matches!(Manifest::check(&d.signed, &[]), Err("root")));
+        assert_eq!(d.accept(r, 1), Err(Reason::Member));
+        assert_eq!(d.install(d.signed.clone()), Err(Reason::Stale));
+        assert!(matches!(Manifest::check(&d.signed, &[]), Err(Reason::Root)));
         let mut bad = d.signed.raw.to_vec();
         *bad.last_mut().unwrap() ^= 1;
-        assert_eq!(d.install(Record::parse(&bad).unwrap()), Err("manifest"));
+        assert_eq!(
+            d.install(Record::parse(&bad).unwrap()),
+            Err(Reason::Manifest)
+        );
     }
     #[test]
     fn superseded_record_stays_gone_after_expiry() {
@@ -343,7 +328,7 @@ pub(crate) mod tests {
         d.gc(20);
         let a = id(other.verifying_key().as_bytes());
         assert!(d.get(a, "a").is_none());
-        assert_eq!(d.accept(rec(&other, 1, "a", 1000), 21), Err("stale"));
+        assert_eq!(d.accept(rec(&other, 1, "a", 1000), 21), Err(Reason::Stale));
         assert!(d.get(a, "a").is_none());
         // A clone of a held sequence still reaches clone handling.
         d.accept(rec(&other, 3, "b", 1000), 21).unwrap();
@@ -362,7 +347,7 @@ pub(crate) mod tests {
         let (mut d, k) = fixture();
         let status = |addrs: usize, pad: usize| {
             let addr: Vec<_> = (0..addrs).map(|i| format!("\"10.0.0.{i}:1\"")).collect();
-            let head = format!(r#"{{"addr":[{}],"at":1,"pad":""#, addr.join(","));
+            let head = format!(r#"{{"addr":[{}],"manifest":1,"version":""#, addr.join(","));
             format!("{head}{}\"}}", "x".repeat(pad - head.len() - 2))
         };
         let write = |seq, value: &str| {
@@ -384,9 +369,24 @@ pub(crate) mod tests {
         assert!(d.accept(write(1, &status(8, NODE_MAX)), 10).is_ok());
         assert_eq!(
             d.accept(write(2, &status(8, NODE_MAX + 1)), 10),
-            Err("format")
+            Err(Reason::Format)
         );
-        assert_eq!(d.accept(write(3, &status(9, 200)), 10), Err("format"));
+        assert_eq!(d.accept(write(3, &status(9, 200)), 10), Err(Reason::Format));
+        // Exactly addr, version and manifest: an extra or a missing field
+        // is refused.
+        for (seq, bad) in [
+            (
+                4,
+                r#"{"addr":["10.0.0.1:1"],"version":"1","manifest":1,"at":1}"#,
+            ),
+            (5, r#"{"addr":["10.0.0.1:1"],"version":"1"}"#),
+            (6, r#"{"addr":[],"version":"1","manifest":1}"#),
+            (7, r#"{"addr":["10.0.0.1:1"],"version":1,"manifest":1}"#),
+        ] {
+            assert_eq!(d.accept(write(seq, bad), 10), Err(Reason::Format), "{bad}");
+        }
+        let good = r#"{"addr":["10.0.0.1:1"],"version":"1","manifest":1}"#;
+        assert!(d.accept(write(8, good), 10).is_ok());
     }
     #[test]
     fn clone_and_quota() {
@@ -401,6 +401,6 @@ pub(crate) mod tests {
         for i in 2..=256 {
             d.accept(rec(&k, i, &i.to_string(), 20), 1).unwrap()
         }
-        assert_eq!(d.accept(rec(&k, 257, "over", 20), 1), Err("quota"));
+        assert_eq!(d.accept(rec(&k, 257, "over", 20), 1), Err(Reason::Quota));
     }
 }

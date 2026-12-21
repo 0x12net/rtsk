@@ -6,10 +6,11 @@ mod rng;
 use ed25519_dalek::SigningKey;
 use rng::SimRng;
 use rtsk_core::{
-    consts::{ACK_DELAY, INPUT_QUEUE},
+    consts::{ACK_DELAY, INPUT_QUEUE, MTU_MAX, MTU_MIN},
     id::{Id, hex},
     manifest::{Manifest, Member},
-    node::{Command, Config, Node},
+    node::{Command, Config, Node, Now},
+    record::Check,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -63,7 +64,7 @@ pub struct Observations {
     pub deliveries: BTreeMap<(usize, Id), Time>,
     pub manifests: BTreeMap<(usize, u64), Time>,
     /// Bytes sent per node, indexed by datagram type.
-    pub bytes: Vec<[u64; 9]>,
+    pub bytes: Vec<[u64; 11]>,
     pub max_queue: Vec<usize>,
     pub input_drops: Vec<u64>,
     pub logs: Vec<serde_json::Value>,
@@ -89,13 +90,12 @@ struct Slot {
     addr: SocketAddr,
     clock: i64,
     bound: u64,
+    /// The accepted manifest of the trust file; its roots are the trusted
+    /// ones.
     disk: Vec<u8>,
     cpu: Cpu,
     bps: u64,
     wire_us: u64,
-    mtu: usize,
-    /// The saved epoch (`<data>/epoch`), lost with the data directory.
-    epoch: u32,
 }
 pub enum Action {
     Load(usize, Vec<u8>),
@@ -119,6 +119,10 @@ pub struct Sim {
     bad: Vec<Vec<bool>>,
     rng: SimRng,
     sequence: u64,
+    /// The simulation seed and the starts so far: the host seed of every
+    /// start derives from both.
+    seed: u64,
+    starts: u64,
     events: queue::Queue<Event>,
     tick: Time,
 }
@@ -131,6 +135,13 @@ pub fn root() -> SigningKey {
 }
 fn addr(i: usize) -> SocketAddr {
     SocketAddr::from(([10, 0, 0, (i + 1) as u8], 7400))
+}
+/// The root keys of a signed manifest, as the trust file keeps them.
+fn roots(signed: &[u8]) -> Vec<String> {
+    let r = rtsk_core::record::Record::parse(signed).unwrap();
+    serde_json::from_slice::<Manifest>(r.value())
+        .unwrap()
+        .root_keys
 }
 pub fn manifest(n: usize) -> Manifest {
     Manifest {
@@ -153,14 +164,15 @@ impl Sim {
     pub fn node_mut(&mut self, i: usize) -> &mut Node {
         self.slots[i].node.as_mut().unwrap()
     }
+    /// Unix milliseconds of node i's wall clock.
     pub fn unix_ms(&self, i: usize) -> Time {
-        self.time(i)
+        (ORIGIN + self.now).saturating_add_signed(self.slots[i].clock)
     }
     pub fn new(n: usize, seed: u64, link: Link) -> Self {
         let signed = manifest(n).sign(&root()).unwrap();
         let mut sim = Self {
             obs: Observations {
-                bytes: vec![[0; 9]; n],
+                bytes: vec![[0; 11]; n],
                 max_queue: vec![0; n],
                 input_drops: vec![0; n],
                 ..Default::default()
@@ -178,13 +190,13 @@ impl Sim {
                     cpu: Cpu::default(),
                     bps: 0,
                     wire_us: 0,
-                    mtu: 1200,
-                    epoch: 0,
                 })
                 .collect(),
             bad: vec![vec![false; n]; n],
             rng: SimRng::derive(seed, 0),
             sequence: 0,
+            seed,
+            starts: 0,
             events: queue::Queue::new(),
             tick: ACK_DELAY,
         };
@@ -202,16 +214,23 @@ impl Sim {
     pub fn addr(&self, i: usize) -> SocketAddr {
         self.slots[i].addr
     }
-    fn time(&self, i: usize) -> Time {
-        (ORIGIN + self.now).saturating_add_signed(self.slots[i].clock)
+    /// The times of an event at node i: the simulated time on the
+    /// monotonic clock, its own wall clock in seconds.
+    fn time(&self, i: usize) -> Now {
+        Now {
+            mono: self.now,
+            unix: self.unix_ms(i) / 1000,
+        }
     }
+    /// Step node i's wall clock to `offset` ms from the simulated time; its
+    /// monotonic clock does not move.
     pub fn set_clock(&mut self, i: usize, offset: i64) {
         self.slots[i].clock = offset
     }
-    /// Configure node i with `mtu` from its next restart and limit every
-    /// path to and from it to that size.
+    /// Limit every path to and from node i to `mtu` bytes of UDP payload.
+    /// Nodes learn it as from the host: by probe, and after a datagram
+    /// above it (EMSGSIZE).
     pub fn set_mtu(&mut self, i: usize, mtu: usize) {
-        self.slots[i].mtu = mtu;
         for j in 0..self.slots.len() {
             self.links[i][j].mtu = mtu;
             self.links[j][i].mtu = mtu;
@@ -226,26 +245,39 @@ impl Sim {
         s.cpu.queue.clear();
         s.cpu.busy_until = 0.;
     }
+    /// `rtsk join` with a new invite: the trust file gets `manifest`; the
+    /// node starts again with the given snapshot.
+    pub fn join(&mut self, i: usize, manifest: Vec<u8>, snapshot: &[u8]) {
+        self.slots[i].disk = manifest;
+        self.restart(i, snapshot, false)
+    }
+    pub fn running(&self, i: usize) -> bool {
+        self.slots[i].node.is_some()
+    }
     /// Simulate rejoining with the last signed manifest after disk loss.
     pub fn restart(&mut self, i: usize, snapshot: &[u8], lost: bool) {
         self.stop(i);
         let now = self.time(i);
+        // As the product: a new random seed at every start, here derived
+        // from the simulation seed.
+        self.starts += 1;
+        let mut rng = SimRng::derive(self.seed, 1 << 32 | self.starts);
+        let mut seed = [0; 32];
+        for c in seed.chunks_mut(8) {
+            c.copy_from_slice(&rng.next_u64().to_be_bytes())
+        }
         let s = &mut self.slots[i];
         if lost {
             s.bound = 0;
-            s.epoch = 0
         }
-        // As the product: above the saved epoch and at least the seconds of
-        // the node's clock; peers restore their epochs from the snapshot.
-        s.epoch = (s.epoch + 1).max((now / 1000) as u32);
         let cfg = Config {
             key: key(i),
-            roots: vec![hex(root().verifying_key().as_bytes())],
-            epoch: s.epoch,
-            mtu: s.mtu,
+            roots: roots(&s.disk),
+            seed,
             addrs: vec![s.addr],
             bootstrap: vec![addr(0)],
-            prefer: vec![],
+            debug: true,
+            floor: 0,
         };
         let node = Node::start(cfg, &s.disk, snapshot, s.bound, now).unwrap();
         self.obs
@@ -256,7 +288,7 @@ impl Sim {
             .db
             .records
             .values()
-            .filter(|r| r.flags & 2 != 0 && r.flags & 1 == 0 && r.expires > now / 1000)
+            .filter(|r| r.flags & 2 != 0 && r.flags & 1 == 0 && r.expires > now.unix)
         {
             self.obs.deliveries.entry((i, r.hash)).or_insert(self.now);
         }
@@ -312,13 +344,29 @@ impl Sim {
             self.drain(i)
         }
     }
+    /// The route MTU node i's host finds for `to`: the link's, MTU_MIN for
+    /// an address no node has.
+    fn route_mtu(&self, i: usize, to: SocketAddr) -> usize {
+        (self.slots.iter().position(|s| s.addr == to))
+            .map_or(MTU_MIN, |j| self.links[i][j].mtu)
+            .clamp(MTU_MIN, MTU_MAX)
+    }
     fn send(&mut self, i: usize, to: SocketAddr, b: Vec<u8>) {
-        self.obs.bytes[i][b[1] as usize] += b.len() as u64;
         let Some(j) = self.slots.iter().position(|s| s.addr == to) else {
+            self.obs.bytes[i][b[1] as usize] += b.len() as u64;
             return;
         };
         let link = self.links[i][j];
-        if !link.up || b.len() > link.mtu || link.lost(&mut self.bad[i][j], &mut self.rng) {
+        // As the kernel: a datagram above the route MTU is not sent and the
+        // host probes the route again.
+        if b.len() > link.mtu {
+            let t = self.time(i);
+            let mtu = self.route_mtu(i, to);
+            self.slots[i].node.as_mut().unwrap().route_mtu(t, to, mtu);
+            return;
+        }
+        self.obs.bytes[i][b[1] as usize] += b.len() as u64;
+        if !link.up || link.lost(&mut self.bad[i][j], &mut self.rng) {
             return;
         }
         let src = self.addr(i);
@@ -367,8 +415,16 @@ impl Sim {
                         }
                     }
                     Command::SendUdp(to, b) => self.send(i, to, b),
+                    Command::Probe(to) => {
+                        let mtu = self.route_mtu(i, to);
+                        self.slots[i].node.as_mut().unwrap().route_mtu(t, to, mtu)
+                    }
                 }
             }
+        }
+        // As the product: the manifest is saved, the node stops.
+        if self.node(i).excluded() {
+            self.stop(i)
         }
     }
     pub fn publish(
@@ -378,7 +434,7 @@ impl Sim {
         path: &str,
         value: &[u8],
         ttl: Option<u32>,
-    ) -> Result<(), &'static str> {
+    ) -> Check<()> {
         let t = self.time(i);
         let id = rtsk_core::id::id(key(target).verifying_key().as_bytes());
         let res = self.slots[i]

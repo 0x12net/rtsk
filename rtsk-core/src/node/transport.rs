@@ -171,7 +171,15 @@ impl Node {
     pub fn route_mtu(&mut self, now: super::Now, to: SocketAddr, mtu: usize) {
         self.at(now);
         if let Some(s) = self.net.sizes.get_mut(&to) {
-            *s = Some(mtu.clamp(MTU_MIN, MTU_MAX))
+            let mtu = mtu.clamp(MTU_MIN, MTU_MAX);
+            if s.replace(mtu).is_some_and(|old| mtu < old) {
+                // Poll active routes now to re-cut any oversized flight.
+                for a in self.peers() {
+                    if self.addr(a) == Some(to) {
+                        self.flush(a)
+                    }
+                }
+            }
         }
     }
     /// The datagram `m` to `peer` in the current session, confirmed or

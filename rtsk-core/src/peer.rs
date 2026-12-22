@@ -5,16 +5,28 @@ use crate::{consts::*, id::*, record::*, wire::*};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 struct Flight {
     msg: Msg,
-    /// The hash of the record it carries.
-    hash: Option<Id>,
-    /// The record of a direct push, queued again in a new session.
-    push: Option<Record>,
+    /// The original range, kept even when only filling a gap.
+    job: Option<Job>,
     time: u64,
     rto: u64,
     retries: u8,
 }
-/// A record to send, whether it is a push, and the offset sent so far.
-struct Job(Record, bool, usize);
+/// A record, whether it is a push, its byte range and whether sending
+/// has started (also true for re-cut ranges starting at zero).
+#[derive(Clone)]
+struct Job(Record, bool, std::ops::Range<usize>, bool);
+impl Job {
+    fn fragment(&self, n: u32) -> Msg {
+        let Job(r, _, range, _) = self;
+        Msg::Frag(
+            n,
+            r.hash,
+            r.raw.len() as u32,
+            range.start as u32,
+            r.raw[range.clone()].to_vec(),
+        )
+    }
+}
 pub struct Peer {
     pub down: bool,
     /// The lowest sequence among the pushes not acknowledged when contact
@@ -24,6 +36,7 @@ pub struct Peer {
     variance: u64,
     grow: u64,
     cwnd: usize,
+    mtu: usize,
     credit: usize,
     next: u32,
     flight: BTreeMap<u32, Flight>,
@@ -47,6 +60,7 @@ impl Default for Peer {
             variance: 0,
             grow: 0,
             cwnd: CWND_INIT,
+            mtu: MTU_MIN,
             credit: INPUT_QUEUE,
             next: 1,
             flight: Default::default(),
@@ -75,8 +89,8 @@ impl Peer {
     /// Unsent records that are no longer current go.
     pub fn prune(&mut self, db: &crate::db::Db) {
         let held = &mut self.held;
-        self.queue.retain(|Job(r, _, offset)| {
-            let keep = *offset > 0
+        self.queue.retain(|Job(r, _, _, started)| {
+            let keep = *started
                 || if r.path == "_manifest" {
                     db.signed.hash == r.hash
                 } else {
@@ -103,15 +117,16 @@ impl Peer {
             return;
         }
         let held = &mut self.held;
-        self.queue.retain(|Job(old, _, offset)| {
-            let keep = *offset > 0 || r.author != old.author || r.path != old.path;
+        self.queue.retain(|Job(old, _, _, started)| {
+            let keep = *started || r.author != old.author || r.path != old.path;
             if !keep {
                 release(held, &old.hash)
             }
             keep
         });
         hold(&mut self.held, r.hash);
-        self.queue.push_back(Job(r, push, 0))
+        let len = r.raw.len();
+        self.queue.push_back(Job(r, push, 0..len, false))
     }
     /// Take the next message ID.
     pub(crate) fn number(&mut self) -> u32 {
@@ -131,8 +146,12 @@ impl Peer {
     /// not yet acknowledged are queued again, in their order.
     pub fn renew(&mut self) {
         let old = std::mem::take(self);
-        let flight = old.flight.into_values().filter_map(|f| f.push);
-        let queued = (old.queue.into_iter()).filter_map(|Job(r, push, _)| push.then_some(r));
+        let flight = old
+            .flight
+            .into_values()
+            .filter_map(|f| f.job)
+            .filter_map(|Job(r, push, ..)| push.then_some(r));
+        let queued = (old.queue.into_iter()).filter_map(|Job(r, push, ..)| push.then_some(r));
         for r in flight.chain(queued) {
             self.enqueue(r, true)
         }
@@ -142,8 +161,12 @@ impl Peer {
     /// contact leaves no hole in the peer's receive window.
     pub fn lose(&mut self) {
         self.down = true;
-        let flight = self.flight.values().filter_map(|f| f.push.as_ref());
-        let queued = (self.queue.iter()).filter_map(|Job(r, push, _)| push.then_some(r));
+        let flight = self
+            .flight
+            .values()
+            .filter_map(|f| f.job.as_ref())
+            .filter_map(|Job(r, push, ..)| push.then_some(r));
+        let queued = (self.queue.iter()).filter_map(|Job(r, push, ..)| push.then_some(r));
         self.lowest = (flight.chain(queued))
             .filter(|r| r.path != "_manifest")
             .map(|r| r.seq)
@@ -199,8 +222,8 @@ impl Peer {
             if !ranges.iter().any(|&(a, k)| n >= a && n - a < u32::from(k)) {
                 return true;
             }
-            if let Some(h) = &f.hash {
-                release(held, h)
+            if let Some(Job(r, ..)) = &f.job {
+                release(held, &r.hash)
             }
             if f.retries == 0 {
                 let sample = now.saturating_sub(f.time).max(1);
@@ -219,12 +242,56 @@ impl Peer {
             false
         });
     }
+    /// Skipping an ID stalls the receive window. Fill every gap with
+    /// one byte from the same record so we need only one assembly slot.
+    /// A late ACK may refer to the original, so every byte goes again
+    /// under fresh IDs. The old flights keep their original push state.
+    fn recut(&mut self, mtu: usize, now: u64, rto: u64, out: &mut Vec<(Msg, bool)>) {
+        let mut recut: Vec<Job> = vec![];
+        for (&n, f) in &mut self.flight {
+            let Some(job) = &f.job else { continue };
+            let size = match &f.msg {
+                Msg::Rec(..) => HEADER + 8 + job.2.len(),
+                Msg::Frag(_, _, _, _, data) => FRAG_HEADER + data.len(),
+                _ => unreachable!(),
+            };
+            if size <= mtu {
+                continue;
+            }
+            hold(&mut self.held, job.0.hash);
+            recut.push(job.clone());
+            let Job(r, _, range, _) = &recut[0];
+            f.msg = Msg::Frag(
+                n,
+                r.hash,
+                r.raw.len() as u32,
+                range.start as u32,
+                vec![r.raw[range.start]],
+            );
+            f.time = now;
+            f.rto = rto;
+            f.retries = 1;
+            out.push((f.msg.clone(), true));
+        }
+        for job in recut.into_iter().rev() {
+            self.queue.push_front(job);
+        }
+    }
     pub fn poll(&mut self, now: u64, mtu: usize) -> Vec<(Msg, bool)> {
         let mut out = vec![];
         if self.down {
             return out;
         }
+        let rto = if self.srtt == 0 {
+            RTO_INIT
+        } else {
+            (self.srtt + 4 * self.variance).clamp(RTO_MIN, RTO_MAX)
+        };
         let mut loss = false;
+        if mtu < self.mtu {
+            self.recut(mtu, now, rto, &mut out);
+        }
+        self.mtu = mtu;
         for f in self.flight.values_mut() {
             if now.saturating_sub(f.time) < f.rto {
                 continue;
@@ -243,52 +310,44 @@ impl Peer {
             f.rto = (f.rto * 2).min(RTO_MAX);
             out.push((f.msg.clone(), true))
         }
-        let rto = if self.srtt == 0 {
-            RTO_INIT
-        } else {
-            (self.srtt + 4 * self.variance).clamp(RTO_MIN, RTO_MAX)
-        };
         // A zero credit still allows one packet in flight. It probes the
         // closed window, so the next ACK can open it again (D-06).
         while self.flight.len() < self.cwnd.min(self.credit.max(1)) {
-            let (n, msg, hash, push) = if let Some(m) = self.syncs.pop_front() {
-                (m.number().unwrap(), m, None, None)
+            let (n, msg, job) = if let Some(m) = self.syncs.pop_front() {
+                (m.number().unwrap(), m, None)
             } else {
-                let Some(Job(r, push, offset)) = self.queue.front_mut() else {
+                let Some(Job(r, push, range, started)) = self.queue.front_mut() else {
                     break;
                 };
                 let n = self.next;
                 self.next = n.wrapping_add(1).max(1);
-                let raw = &r.raw;
-                let (msg, done) = if raw.len() + HEADER + 8 <= mtu {
-                    (Msg::Rec(n, vec![raw.to_vec()]), true)
+                *started = true;
+                let whole =
+                    range.start == 0 && range.end == r.raw.len() && r.raw.len() + HEADER + 8 <= mtu;
+                let end = if whole {
+                    range.end
                 } else {
-                    let end = (*offset + mtu - FRAG_HEADER).min(raw.len());
-                    let m = Msg::Frag(
-                        n,
-                        r.hash,
-                        raw.len() as u32,
-                        *offset as u32,
-                        raw[*offset..end].to_vec(),
-                    );
-                    *offset = end;
-                    (m, end == raw.len())
+                    (range.start + mtu - FRAG_HEADER).min(range.end)
                 };
-                let (hash, push) = (Some(r.hash), push.then(|| r.clone()));
-                let r_hash = r.hash;
-                hold(&mut self.held, r_hash);
-                if done {
+                let job = Job(r.clone(), *push, range.start..end, true);
+                let msg = if whole {
+                    Msg::Rec(n, vec![r.raw.to_vec()])
+                } else {
+                    job.fragment(n)
+                };
+                range.start = end;
+                if range.start == range.end {
                     self.queue.pop_front();
-                    release(&mut self.held, &r_hash);
+                } else {
+                    hold(&mut self.held, r.hash);
                 }
-                (n, msg, hash, push)
+                (n, msg, Some(job))
             };
             self.flight.insert(
                 n,
                 Flight {
                     msg: msg.clone(),
-                    hash,
-                    push,
+                    job,
                     time: now,
                     rto,
                     retries: 0,
@@ -303,6 +362,53 @@ impl Peer {
 mod tests {
     use super::*;
     use crate::db::tests::{fixture, rec};
+    /// The first fragment made it before the drop. Its ACK arrives
+    /// after the split, so the peer ignores the shortened retry.
+    #[test]
+    fn a_late_ack_does_not_release_recut_ranges() {
+        let (_, k) = fixture();
+        let r = Record::sign(
+            &k,
+            1,
+            Write {
+                path: "big",
+                value: &vec![42; VALUE_MAX],
+                props: &[],
+                flags: 0,
+                expires: 100,
+            },
+        )
+        .unwrap();
+        let mut p = Peer {
+            cwnd: 32,
+            ..Default::default()
+        };
+        p.enqueue(r.clone(), false);
+        let mut rx = Peer::default();
+        let mut parts = crate::frag::Assemblies::default();
+        let first = p.poll(0, MTU_MAX).remove(0).0;
+        assert!(rx.receive(1, 0).unwrap());
+        assert!(parts.push(r.author, 0, &first).unwrap().is_none());
+        let mut sent = p.poll(1, 700);
+        p.acknowledged(2, &[(1, 1)], 8);
+        assert!(p.holds(&r.hash));
+        let mut complete = None;
+        for t in 3..400 {
+            for (m, _) in sent {
+                let n = m.number().unwrap();
+                if rx.receive(n, t).unwrap() {
+                    if let Some(raw) = parts.push(r.author, t, &m).unwrap() {
+                        complete = Some(raw);
+                    }
+                    p.acknowledged(t, &[(n, 1)], 8);
+                }
+            }
+            sent = p.poll(t, 700);
+        }
+        assert_eq!(complete.as_deref(), Some(r.raw.as_ref()));
+        assert!(!p.holds(&r.hash));
+        assert_eq!(p.pending(), 0);
+    }
     /// SYNC frames go ahead of queued records, within the window.
     #[test]
     fn sync_frames_go_first() {
@@ -352,8 +458,8 @@ mod tests {
                 *scan.entry(r.hash).or_default() += 1
             }
             for f in p.flight.values() {
-                if let Some(h) = f.hash {
-                    *scan.entry(h).or_default() += 1
+                if let Some(Job(r, ..)) = &f.job {
+                    *scan.entry(r.hash).or_default() += 1
                 }
             }
             assert_eq!(p.held, scan);

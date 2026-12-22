@@ -5,7 +5,7 @@
 //! sequence rule refuses its older versions as `stale`, and it counts
 //! toward no quota (REQUIREMENTS.md, Records and lifetime).
 use crate::{consts::*, id::*, manifest::*, record::*, tree::Tree};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 pub type Topic = (Id, String);
 /// A `_node` value: exactly these fields.
 #[derive(serde::Deserialize)]
@@ -20,6 +20,7 @@ pub struct Db {
     pub manifest: Manifest,
     pub signed: Record,
     pub records: HashMap<Topic, Record>,
+    hashes: HashSet<Id>,
     pub index: BTreeMap<Id, BTreeMap<u64, String>>,
     pub members: BTreeMap<Id, Member>,
     /// Per own path, the greatest expiry of its superseded versions.
@@ -42,6 +43,7 @@ impl Db {
             signed,
             manifest,
             records: Default::default(),
+            hashes: Default::default(),
             index: Default::default(),
             members: Default::default(),
             shadow: Default::default(),
@@ -56,6 +58,9 @@ impl Db {
     }
     pub fn get(&self, a: Id, p: &str) -> Option<&Record> {
         self.records.get(&(a, p.into()))
+    }
+    pub(crate) fn holds(&self, hash: &Id) -> bool {
+        self.signed.hash == *hash || self.hashes.contains(hash)
     }
     /// The highest own sequence held.
     pub fn top(&self) -> u64 {
@@ -94,6 +99,7 @@ impl Db {
     }
     pub fn remove(&mut self, t: &Topic) {
         if let Some(r) = self.records.remove(t) {
+            self.hashes.remove(&r.hash);
             self.index.get_mut(&r.author).unwrap().remove(&r.seq);
             self.tree.remove(&r.author, &r.path);
         }
@@ -214,10 +220,12 @@ impl Db {
         let idx = self.index.entry(a).or_default();
         let seq = r.seq;
         idx.insert(seq, r.path.clone());
-        if let Some(old) = self.records.insert(t, r)
-            && old.seq != seq
-        {
-            idx.remove(&old.seq);
+        self.hashes.insert(r.hash);
+        if let Some(old) = self.records.insert(t, r) {
+            self.hashes.remove(&old.hash);
+            if old.seq != seq {
+                idx.remove(&old.seq);
+            }
         }
         Ok(())
     }

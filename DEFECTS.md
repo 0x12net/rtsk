@@ -16,15 +16,15 @@ Format:
 
 ---
 
-## D-24 [ ] core: a ring partner can keep a node's first sync incomplete
+## D-24 [x] core: a ring partner can keep a node's first sync incomplete
 - found: 2026-12-22, review of SYNC_LONG in block 13 | repro: a malicious ring partner answers each first sync of a new or data-lost node slowly enough to end it incomplete (SYNC_QUERIES or SYNC_LONG) instead of failed; `rtsk-core/src/node/sync.rs` walks the ring only after a failure, so the next attempt goes to the same partner
 - expected / actual: the node reaches a complete first sync with another member / it stays in first-contact mode, and without its seq file it cannot sign, as long as the partner wants
-- fix:
+- fix: 14.2 walks on after incomplete attempts until the first complete sync.
 
-## D-23 [ ] core: an own record refused while the seq file is lost does not raise the next sequence
+## D-23 [x] core: an own record refused while the seq file is lost does not raise the next sequence
 - found: 2026-12-22, review of the lost seq fix in block 13 | repro: a node without its seq file receives in its first sync an own record refused as `quota` or `future`; `rtsk-core/src/node.rs` counts only signed-and-accepted own records as seen, and the refusal memory keeps `version`/`node` in `node/sync.rs` from asking for it again
 - expected / actual: the next sequence goes above every own sequence the network holds / the comparison of the own vertex counts as done without that record, and settle can choose a next sequence at or below it, reusing a sequence
-- fix:
+- fix: 14.1 counts own sequences after signature verification even when the record is refused.
 
 ## D-22 [x] core: a failed GC tombstone loses the shadow, and the replaced version can come back
 - found: 2026-12-21, task 13.1 | repro: an own record expires before its shadow_until while the tombstone write fails (quota, or a sequence reservation pending); `rtsk-core/src/node.rs` `tick` removes the record and its shadow in `db.gc` and inserts the shadow again only when the write succeeds

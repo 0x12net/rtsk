@@ -434,6 +434,12 @@ impl Node {
     fn data(&mut self, a: Id, m: &Msg) -> Check<()> {
         let list = match m {
             Msg::Rec(_, l) => l.clone(),
+            // The original may have arrived before the MTU drop.
+            // Its re-cut tails must not occupy an assembly slot.
+            Msg::Frag(_, h, ..) if self.db.holds(h) => {
+                self.net.assemblies.discard(a, *h);
+                return Ok(());
+            }
             Msg::Frag(..) => match self.net.assemblies.push(a, self.now, m)? {
                 Some(b) => vec![b],
                 None => return Ok(()),

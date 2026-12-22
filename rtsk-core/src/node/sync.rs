@@ -221,6 +221,11 @@ impl Node {
         if matches!(e, Reason::Dup | Reason::Sig | Reason::Member) {
             return;
         }
+        // Even a refusal that expires immediately proves this sequence
+        // was used. Keep it for settle independently of refusal memory.
+        if self.lost && r.author == self.db.own {
+            self.db.next = self.db.next.max(r.seq.saturating_add(1));
+        }
         let until = match e {
             Reason::Quota | Reason::Future => self.unix + self.period() / 1000,
             _ => r.expires,
@@ -237,7 +242,9 @@ impl Node {
     /// was not tried at this sync time, the node excepted.
     fn ring_after(&self, from: Id) -> Option<Id> {
         let own = self.db.own;
-        let after = self.db.members.range(from..).skip(1);
+        // A manifest change may have removed the previous partner.
+        use std::ops::Bound::{Excluded, Unbounded};
+        let after = self.db.members.range((Excluded(from), Unbounded));
         let wrap = self.db.members.range(..from);
         after
             .chain(wrap)
@@ -296,7 +303,7 @@ impl Node {
         run.todo.push_back(Query::Open);
         self.pump()
     }
-    /// End the running sync; a failed one walks on to the next member.
+    /// Walk on after failure, and after incomplete attempts until the first success.
     fn end(&mut self, how: End) {
         let Some(run) = self.sync.run.take() else {
             return;
@@ -321,8 +328,8 @@ impl Node {
                     self.settle()
                 }
             }
-            End::Incomplete => {}
-            End::Failed => {
+            End::Incomplete if self.sync.first => {}
+            End::Incomplete | End::Failed => {
                 if let Some(next) = self.ring_after(run.peer) {
                     self.begin(next)
                 }

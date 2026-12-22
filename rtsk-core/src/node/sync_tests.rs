@@ -326,7 +326,43 @@ fn timeouts_and_the_walk() {
     }
     a.tick(ms(t1 + PERIOD + 10));
     assert_eq!(ends(&a), ["incomplete"]);
+    assert!(a.sync.run.is_none());
 }
+#[test]
+fn an_incomplete_first_sync_tries_the_next_member() {
+    let (a, x, y) = trio();
+    let mut a = restart_from(&a, &[], 9, 10000);
+    session(&mut a, x);
+    session(&mut a, y);
+    let first = a.sync.run.as_ref().unwrap().peer;
+    let second = a.ring_after(first).unwrap();
+    a.sync_ready(first);
+    // Keep the OPEN alive past the ordinary query timeout and several
+    // first-contact rounds, but never finish the exchange.
+    let limit = 10000 + PERIOD.max(SYNC_LONG);
+    let mut slow = Liar { id: first, n: 0 };
+    for t in (10000..limit).step_by(SYNC_TIMEOUT as usize / 2) {
+        slow.ack(&mut a, t);
+        a.tick(ms(t));
+    }
+    a.tick(ms(limit));
+    assert_eq!(ends(&a), ["incomplete"]);
+    assert!(a.lost);
+    assert_eq!(a.sync.run.as_ref().unwrap().peer, second);
+
+    let mut partner = Liar { id: second, n: 0 };
+    let root = Op::Root(a.db.signed.seq, a.db.signed.hash, false);
+    let q = query(&a, |q| *q == Query::Open);
+    partner.reply(&mut a, limit, q, root);
+    for _ in 0..2 {
+        let q = query(&a, |q| matches!(q, Query::Desc(..)));
+        partner.reply(&mut a, limit, q, Op::Node(false, None, vec![]));
+    }
+    a.tick(ms(limit + 10));
+    assert_eq!(ends(&a), ["incomplete", "complete"]);
+    assert!(a.sync.first && !a.lost);
+}
+
 /// Before the first complete sync the ring partner every round; after it,
 /// every SYNC_RANDOM-th sync time a random member that is not down.
 #[test]
@@ -573,7 +609,7 @@ fn liar_open() -> (Node, Liar) {
 }
 /// Answer every query of `a` with nothing until its sync ends; the state.
 fn answer_nothing(a: &mut Node, liar: &mut Liar, mut t: u64) -> String {
-    while let Some(run) = a.sync.run.as_ref() {
+    while let Some(run) = a.sync.run.as_ref().filter(|r| r.peer == liar.id) {
         let open: Vec<(u32, Query)> = (run.open.iter())
             .map(|(n, (q, _))| (*n, q.clone()))
             .collect();
@@ -663,6 +699,21 @@ fn a_streaming_answer_outlives_the_timeout() {
     assert_eq!(ends(&a), ["complete"]);
     assert!(a.db.get(m, "s0").is_some());
 }
+#[test]
+fn a_refused_own_record_raises_the_next_sequence() {
+    let (a, mut b) = pair();
+    let mut a = restart_from(&a, &[], 9, 12000);
+    let high = SEQ_GAP + 100;
+    // The partner accepted this record with its clock further ahead.
+    let r = signed(1, high, "future", b"v", 1000 + TTL_MAX + CLOCK_SKEW);
+    b.db.accept(r, 1000).unwrap();
+    let (_, state) = one_sync(&mut a, &mut b, 12000);
+    assert_eq!(state, "complete");
+    assert_eq!(a.diag["drop.future"], 1);
+    assert!(!a.lost);
+    assert_eq!(a.db.next, high + SEQ_GAP);
+}
+
 /// A node without its seq file that holds an old snapshot completes its
 /// first sync: the DESC of its own author vertex asked first is not asked
 /// again from the root's NODE.

@@ -144,7 +144,7 @@ why, keep the entry so it is not proposed again).
 - cost / risk: wire or behavior change.
 - decision: owner, 2026-12-20: rejected; pages stay.
 
-## IDEA-12 [ ] Re-cut queued datagrams when a route MTU shrinks (2026-12-21)
+## IDEA-12 [+] Re-cut queued datagrams when a route MTU shrinks (2026-12-21)
 - problem: a datagram numbered before the route MTU drops keeps its size and
   is lost on every retry; the peer goes down after RETRIES (about 12 s) and
   only the new session queues the pushes again (task 12.11, PROTOCOL.md
@@ -153,8 +153,12 @@ why, keep the entry so it is not proposed again).
   size, and end the session at once when a numbered datagram in flight no
   longer fits, instead of waiting for RETRIES
 - cost / risk: small, core only; no wire change
+- decision: owner, 2026-12-22: re-cut outstanding records in the same
+  session, task 14.4.
 
-## IDEA-13 [ ] Narrow the announced `_sub` by each client's subscribe rights (2026-12-21)
+## IDEA-13 [+] Narrow the announced `_sub` by each client's subscribe rights (2026-12-21)
+- accepted: block 14, intersect each subscription with its user's subscribe
+  rights before taking the union
 - problem: the broker's union holds filters as clients subscribed them; a
   client allowed only `gw/temp/#` that subscribes to `#` makes its node
   announce `#`, so every author pushes it everything (review of task 13.3,

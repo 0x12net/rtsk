@@ -80,7 +80,7 @@ fn matches(s: &str, t: &Topic, names: &Names) -> bool {
     }
     l.next().is_none()
 }
-fn intersects(a: &str, b: &str, names: &Names) -> bool {
+fn intersection(a: &str, b: &str, names: &Names) -> Option<String> {
     let (x, p) = parts(a);
     let (y, q) = parts(b);
     if x != "+"
@@ -89,16 +89,32 @@ fn intersects(a: &str, b: &str, names: &Names) -> bool {
         && (resolve(x, names).is_none() || resolve(x, names) != resolve(y, names))
         || p.starts_with('_') != q.starts_with('_')
     {
-        return false;
+        return None;
     }
+    if a == "#" || b == "#" {
+        return Some(if a == "#" { b } else { a }.to_owned());
+    }
+    let mut levels = vec![if x == "+" { y } else { x }];
     let (mut l, mut r) = (p.split('/'), q.split('/'));
     loop {
         match (l.next(), r.next()) {
-            (Some("#"), _) | (_, Some("#")) | (None, None) => return true,
-            (Some(a), Some(b)) if a == b || a == "+" || b == "+" => {}
-            _ => return false,
+            (Some("#"), tail) => {
+                levels.extend(tail.into_iter().chain(r));
+                break;
+            }
+            (tail, Some("#")) => {
+                levels.extend(tail.into_iter().chain(l));
+                break;
+            }
+            (Some("+"), Some(v)) | (Some(v), Some("+")) => levels.push(v),
+            (Some(a), Some(b)) if a == b => levels.push(a),
+            (None, None) => break,
+            _ => return None,
         }
     }
+    let filter = levels.join("/");
+    // The combined literals can exceed the path length limit.
+    valid(&filter).then_some(filter)
 }
 fn allowed(acl: &Option<Vec<String>>, t: &Topic, n: &Names) -> bool {
     acl.as_ref()
@@ -300,20 +316,49 @@ impl Broker {
         self.names = names;
         self.refilter = true;
     }
-    /// The union of the filters of all sessions, disconnected ones not yet
-    /// expired included, as the node announces it in `_sub`: the first
-    /// level a member ID in lowercase hex, `+` or a lone `#`. A filter whose
-    /// name the current names do not resolve is left out.
+    /// The union of filters allowed by each session's subscribe rights,
+    /// including disconnected sessions until expiry. For `_sub`, the first
+    /// level is a member ID in lowercase hex, `+` or a lone `#`. Omit
+    /// filters with unresolved names. Stop once the union proves overflow:
+    /// the core then announces its fallback and logs a warning.
     pub fn filters(&self) -> Set<String> {
-        let all = self.sessions.values().flat_map(|s| s.subs.keys());
-        all.filter_map(|f| match f.split_once('/') {
-            None | Some(("+", _)) => Some(f.clone()),
-            Some((a, p)) => resolve(a, &self.names).map(|id| format!("{}/{p}", hex(&id))),
-        })
-        .collect()
+        // Match rtsk-core's SUB_FILTERS. The core drops the implied
+        // request filter before checking the limit.
+        const SUB_FILTERS: usize = 128;
+        let implied = format!("+/_to/{}/#", hex(&self.own));
+        let mut union = Set::new();
+        let mut overflow = |f: &str| {
+            let filter = match f.split_once('/') {
+                None | Some(("+", _)) => f.to_owned(),
+                Some((a, p)) => {
+                    let Some(id) = resolve(a, &self.names) else {
+                        return false;
+                    };
+                    format!("{}/{p}", hex(&id))
+                }
+            };
+            union.insert(filter);
+            union.len() > SUB_FILTERS + usize::from(union.contains(&implied))
+        };
+        for s in self.sessions.values() {
+            for f in s.subs.keys() {
+                if let Some(acl) = &s.rights.subscribe {
+                    for rule in acl {
+                        if let Some(narrow) = intersection(f, rule, &self.names)
+                            && overflow(&narrow)
+                        {
+                            return union;
+                        }
+                    }
+                } else if overflow(f) {
+                    return union;
+                }
+            }
+        }
+        union
     }
     /// The union of [`Broker::filters`] when a subscription, an
-    /// unsubscription, the end or expiry of a session or new names may
+    /// unsubscription, changed rights, session end or expiry or new names may
     /// have changed it since the last call; the first call reports it.
     pub fn changed_filters(&mut self) -> Option<Set<String>> {
         std::mem::take(&mut self.refilter).then(|| self.filters())
@@ -425,6 +470,7 @@ impl Broker {
             p.sent = false;
         }
         s.online = token;
+        self.refilter |= !s.subs.is_empty() && s.rights.subscribe != rights.subscribe;
         s.rights = rights;
         (
             Connection {
@@ -613,11 +659,10 @@ impl Broker {
         }
         let total: usize = self.sessions.values().map(|s| s.subs.len()).sum();
         let s = self.sessions.get_mut(&c.key).unwrap();
-        if s.rights
-            .subscribe
-            .as_ref()
-            .is_some_and(|acl| !acl.iter().any(|a| intersects(a, &f, &self.names)))
-        {
+        if s.rights.subscribe.as_ref().is_some_and(|acl| {
+            !acl.iter()
+                .any(|a| intersection(a, &f, &self.names).is_some())
+        }) {
             return 0x87;
         }
         if !s.subs.contains_key(&f) && (total >= self.limit || s.subs.len() >= 1024) {
@@ -1197,6 +1242,68 @@ mod filter_tests {
         let mut b = Broker::new([1; 16], 64);
         b.set_names([("me".into(), [1; 16]), ("gw".into(), [2; 16])].into());
         b
+    }
+    #[test]
+    fn filter_intersection() {
+        let names = broker().names;
+        for (a, b, expected) in [
+            ("#", "gw/temp/#", Some("gw/temp/#")),
+            ("a/+/c", "a/b/#", Some("a/b/c")),
+            ("a/b", "+/b/#", Some("a/b")),
+            ("a/b", "a/c", None),
+            ("a/b", "a/b/+", None),
+            ("a/b", "b/b", None),
+            ("#", "+/_node", None),
+        ] {
+            assert_eq!(intersection(a, b, &names).as_deref(), expected);
+            assert_eq!(intersection(b, a, &names).as_deref(), expected);
+        }
+        let id = format!("{}/temp", hex(&[2; 16]));
+        assert_eq!(
+            intersection("gw/#", &id, &names).as_deref(),
+            Some("gw/temp")
+        );
+        // Alternating literals can exceed the path limit only in combination.
+        let x = "x".repeat(64);
+        let a = format!("gw/{x}/+/{x}/+");
+        let b = format!("gw/+/{x}/+/{x}");
+        assert_eq!(intersection(&a, &b, &names), None);
+    }
+    #[test]
+    fn filter_union_stops_at_overflow() {
+        let mut b = broker();
+        let implied = format!("+/_to/{}/#", hex(&b.own));
+        let mut rules = vec![implied.clone()];
+        rules.extend((0..128).map(|i| format!("+/zone{i}/+")));
+        let rights = Rights {
+            subscribe: Some(rules),
+            ..Default::default()
+        };
+        let (c, _) = b.open(&conn("a", 10), rights, 1, at(0));
+        sub(&mut b, &c, &implied);
+        sub(&mut b, &c, "gw/+/sensor0");
+        assert_eq!(b.filters().len(), 129);
+        sub(&mut b, &c, "gw/+/sensor1");
+        let mut filters = b.filters();
+        filters.remove(&implied);
+        assert_eq!(filters.len(), 129);
+    }
+    #[test]
+    fn filters_follow_subscribe_rights() {
+        let mut b = broker();
+        let rights = Rights {
+            subscribe: Some(vec!["gw/temp/#".into(), "+/light".into(), "+/_node".into()]),
+            ..Default::default()
+        };
+        let (c, _) = b.open(&conn("a", 10), rights, 1, at(0));
+        sub(&mut b, &c, "#");
+        let temp = format!("{}/temp/#", hex(&[2; 16]));
+        assert_eq!(b.changed_filters(), set(&[&temp, "+/light"]));
+        b.set_names(Names::new());
+        assert_eq!(b.changed_filters(), set(&["+/light"]));
+        b.close(&c, at(1));
+        b.open(&conn("a", 10), Rights::default(), 2, at(2));
+        assert_eq!(b.changed_filters(), set(&["#"]));
     }
     /// The union of all sessions' filters with names resolved to IDs; a
     /// filter two sessions hold stays until both drop it.

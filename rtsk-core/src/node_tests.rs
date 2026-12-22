@@ -839,6 +839,92 @@ fn records_and_fragments_follow_the_route_mtu() {
         .unwrap();
     assert!(sizes(&a, addr(3), FRAG).is_empty() && sizes(&a, addr(3), REC).len() == 1);
 }
+/// Lose the outstanding REC and FRAGs just before the route shrinks.
+/// The new fragments span more than one receive window.
+#[test]
+fn a_lower_mtu_recuts_the_flight() {
+    let (mut a, mut b) = pair();
+    pump(&mut a, &mut b, 10000);
+    let session = tag(&a, b.db.own);
+    let big = vec![42; VALUE_MAX];
+    a.publish(ms(11000), a.db.own, "x", &[7; 1000], &[], true, None)
+        .unwrap();
+    a.publish(ms(11000), a.db.own, "y", &big, &[], true, None)
+        .unwrap();
+    for kind in [REC, FRAG] {
+        assert!(sizes(&a, addr(3), kind).iter().any(|&n| n > 700));
+    }
+    a.out.clear();
+    a.route_mtu(ms(11001), addr(3), 700);
+    for i in 0..1000 {
+        let t = ms(11002 + i * 20);
+        a.tick(t);
+        for cmd in std::mem::take(&mut a.out) {
+            if let Command::SendUdp(_, bytes) = cmd {
+                assert!(bytes.len() <= 700);
+                b.udp(t, addr(1), &bytes);
+            }
+        }
+        b.tick(t);
+        for cmd in std::mem::take(&mut b.out) {
+            if let Command::SendUdp(_, bytes) = cmd {
+                a.udp(t, addr(3), &bytes);
+            }
+        }
+        assert!(!a.net.peers[&b.db.own].down);
+        assert_eq!(tag(&a, b.db.own), session);
+        if b.db.get(a.db.own, "y").is_some() {
+            break;
+        }
+    }
+    assert_eq!(b.db.get(a.db.own, "x").unwrap().value(), [7; 1000]);
+    assert_eq!(b.db.get(a.db.own, "y").unwrap().value(), big);
+}
+/// Re-cut more whole records than the receiver can assemble at once.
+/// One original already arrived, but its ACK has not come back yet.
+#[test]
+fn recut_records_do_not_exhaust_assembly_slots() {
+    let (mut a, mut b) = pair();
+    pump(&mut a, &mut b, 10000);
+    for i in 0..6 {
+        let t = 11000 + 400 * i;
+        a.publish(ms(t), a.db.own, "warm", &[1], &[], true, None)
+            .unwrap();
+        pump(&mut a, &mut b, t);
+    }
+    let paths = ["a", "b", "c", "d", "e", "f"];
+    a.out.clear();
+    for path in paths {
+        a.publish(ms(14000), a.db.own, path, &[7; 1000], &[], true, None)
+            .unwrap();
+    }
+    assert_eq!(sizes(&a, addr(3), REC).len(), paths.len());
+    for cmd in std::mem::take(&mut a.out) {
+        if let Command::SendUdp(_, bytes) = cmd {
+            b.udp(ms(14000), addr(1), &bytes);
+            break;
+        }
+    }
+    assert!(b.db.get(a.db.own, "a").is_some());
+    a.route_mtu(ms(14001), addr(3), 700);
+    pump(&mut a, &mut b, 14002);
+    for path in paths {
+        assert_eq!(b.db.get(a.db.own, path).unwrap().value(), [7; 1000]);
+    }
+    assert_eq!(b.assembly_bytes(), 0);
+}
+/// A full copy arrived while another source was sending fragments.
+#[test]
+fn a_duplicate_fragment_releases_an_open_assembly() {
+    let (a, mut b) = pair();
+    let r = signed(1, 1, "x", &[7; 1000], 100);
+    let frag = Msg::Frag(1, r.hash, r.raw.len() as u32, 0, r.raw[..10].to_vec());
+    b.data(a.db.own, &frag).unwrap();
+    assert!(b.assembly_bytes() > 0);
+    b.ingest(&r.raw).unwrap();
+    b.data(a.db.own, &frag).unwrap();
+    assert_eq!(b.assembly_bytes(), 0);
+}
 /// Until the host answers, a peer gets MTU_MIN; an address is asked for
 /// once, not per datagram, and an answer for an address the node does not
 /// use is ignored.

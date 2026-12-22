@@ -16,6 +16,9 @@ impl Assemblies {
     pub fn clear(&mut self, a: Id) {
         self.0.retain(|(p, _), _| *p != a)
     }
+    pub(crate) fn discard(&mut self, sender: Id, hash: Id) {
+        self.0.remove(&(sender, hash));
+    }
     pub fn expire(&mut self, now: u64) {
         self.0
             .retain(|_, v| now.saturating_sub(v.last) < REASSEMBLY_TIMEOUT)

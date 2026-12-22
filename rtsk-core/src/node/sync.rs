@@ -580,12 +580,12 @@ impl Node {
             return Err(Reason::Sync);
         }
         ans.queries += 1;
-        let reply = match op {
+        let (v, after) = match op {
             Op::Desc(v, after) => {
                 if !ans.descs.insert((v.clone(), after.clone())) {
                     return Err(Reason::Sync);
                 }
-                self.describe(&v, &after, size)
+                (v, after)
             }
             Op::Want(v, whole) => {
                 let mut list = vec![];
@@ -619,24 +619,36 @@ impl Node {
             }
             _ => unreachable!("a query"),
         };
-        self.net.peers.entry(a).or_default().sync(n, reply);
+        let reply = Self::describe(&self.db.tree, &v, &after, size);
+        self.net
+            .peers
+            .entry(a)
+            .or_default()
+            .description(n, v, after, reply);
         Ok(())
     }
     /// The reply to DESC of `v` after `after` within `size` bytes.
-    fn describe(&self, v: &Path, after: &[u8], size: usize) -> Op {
-        let x = self.db.tree.get(v);
+    pub(super) fn describe(
+        tree: &crate::tree::Tree,
+        v: &Path,
+        after: &[u8],
+        size: usize,
+    ) -> (Op, usize) {
+        let x = tree.get(v);
         if !v.is_empty() && after.is_empty() {
-            let Some(x) = x else { return Op::Flat(vec![]) };
+            let Some(x) = x else {
+                return (Op::Flat(vec![]), SYNC_HEADER);
+            };
             if x.count <= FLAT_MAX {
                 let list = x.records();
                 let bytes: usize = list.iter().map(|(rel, ..)| rel.len() + 26).sum();
                 if SYNC_HEADER + bytes <= size {
-                    return Op::Flat(list);
+                    return (Op::Flat(list), SYNC_HEADER + bytes);
                 }
             }
         }
         let Some(x) = x else {
-            return Op::Node(false, None, vec![]);
+            return (Op::Node(false, None, vec![]), SYNC_HEADER + 2);
         };
         let own = x.own.filter(|_| after.is_empty());
         let mut room = size - SYNC_HEADER - 2 - own.map_or(0, |_| 24);
@@ -656,7 +668,7 @@ impl Node {
             room = room.saturating_sub(cost);
             children.push((seg.clone(), c.hash))
         }
-        Op::Node(more, own, children)
+        (Op::Node(more, own, children), size - room)
     }
     /// A reply of `a` to a query of the running sync.
     fn reply(&mut self, a: Id, q: u32, op: Op) -> Check<()> {

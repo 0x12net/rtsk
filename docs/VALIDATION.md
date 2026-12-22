@@ -14,7 +14,7 @@ The stand `spoof` scenario attacks from a namespace on the same bridge that is n
 
 | Members | Captured | Datagrams per round | Rounds under load | Remote receipts within 100 ms |
 |---:|---:|---:|---:|---:|
-| 30 | 3745 | 10950 | 10 | 10440/10440 |
+| 30 | 3268 | 10014 | 10 | 10440/10440 |
 
 In this run every node's `mac`, `replay`, `member`, `format`, `version`, `session` and `sync` drop counters rose by exactly the datagrams of each kind it was sent plus the RESPs members sent to its address, under load and after the restart, and the control's rose by those RESPs only: a wrong MAC is refused before a SYNC body is read, and the unused type is `format` whoever the sender. Tree roots matched the control's, record counts matched, new subscribers on every node received exactly the published values, and the attacker's address received exactly one RESP per INIT it sent in a member's name (319) and nothing else. A replay is dropped before it can move a route; the status does not list routes.
 
@@ -28,7 +28,7 @@ Simulator latency uses virtual time. The subscriber boundary there is the core's
 | C2 | Without injected loss, 4350/4350 simulated subscriber receipts met 100 ms. On the plain 30-node stand 34800/34800 met the deadline, and 10440/10440 during the 30-node spoof attack. |
 | C3 | Simulator healed a 30-node split after ten minutes, half the nodes subscribed to nothing: the trees were equal 1.8 sync periods after healing. After a ten-minute partition of the plain 30-node stand into halves, all 90 values reached all 30 subscribers 2.088 s after healing and the tree roots agreed 0.052 s later. |
 | C4 | Simulator restarted a node with current, old and missing state: its first sync completed 200, 300 and 400 ms after the restart, after which it held its own records and its partner's, and its next write superseded its earlier ones on every node without a clone. Stand restart and old snapshot checks passed on 30 nodes. |
-| C5 | A new empty node received 30 × 4 MiB by sync from one replica in simulation. On a 10 Mbit/s link, with a sync period of 60 s, an invited node received 120 values of 1048400 bytes each in 110.340 s from launch, in its first sync, with payload verification. |
+| C5 | A new empty node received 30 × 4 MiB by sync from one replica in simulation. On a 10 Mbit/s link, with a sync period of 60 s, an invited node received 120 values of 1048400 bytes each in 136.433 s from launch, in its first sync, with payload verification. |
 | C6 | Retained replay on restart passed in the simulator and on the 30-node stand within 10 s: 0.281 s from launch after a restart of one node, 4.992 s after a cold start of all 30. |
 | C8 | Core tests check a flipped bit, a wrong key, replay, reordering, datagrams of earlier sessions after restarts and a lost data directory, replayed INIT, RESP and CONF, crossing handshakes, unknown senders, and that a forged datagram from a member's address and a replayed one from another address change nothing and move no route; property tests fuzz the parser, every field of INIT, RESP and CONF, every SYNC op and forged datagrams of every type. The stand spoof scenario passed on 30 nodes (above). |
 | C9 | Simulator applied revocation at 30 nodes with 5% loss within 10 s, kept the revoked member isolated in both directions for two sync periods and tested readmission. The plain 30-node trial with 5% loss applied the new serial in 297 ms. The next value reached all 29 remaining subscribers and stayed off the revoked node. |
@@ -39,7 +39,7 @@ With 10% independent loss, 0/4350 simulated subscriber receipts exceeded 6 s. Wi
 
 A write with one subscriber among 30 simulated nodes sends one REC of 263 bytes, to that subscriber, and draws one ACK of 54 bytes; the other members get it by sync ([pilot traffic](REQUIREMENTS.md#pilot-traffic)).
 
-The 20-node LTE scenario delivered all 60 values to all 20 subscribers in 60.290 s, including the 60 s outage of the last node. Smaller stand trials covered address changes, subscription replay, cold start and both steps of root rotation. The simulator also tests quota pressure, CPU dips, clone detection and an offline P4 recipient, and completed 72 virtual hours of mixed load. The stand selftest passed 22 checks. See [the scenario instructions](../stand/README.md) for reproduction.
+The 20-node LTE scenario delivered all 60 values to all 20 subscribers in 60.290 s, including the 60 s outage of the last node. On 30 nodes with a link lowered to an MTU of 1000, all 90 values of 1300 bytes reached all 30 subscribers, and so did the values published after an address change. Smaller stand trials covered subscription replay, cold start and both steps of root rotation. The simulator also tests quota pressure, CPU dips, clone detection and an offline P4 recipient, and completed 72 virtual hours of mixed load. The stand selftest passed 22 checks. See [the scenario instructions](../stand/README.md) for reproduction.
 
 ## Interoperability
 

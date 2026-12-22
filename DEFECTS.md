@@ -16,6 +16,36 @@ Format:
 
 ---
 
+## D-30 [x] core: an ACK that restores contact gives an RTT sample as long as the outage
+- found: 2026-12-22, task 15.4 | repro: `Peer::lose` sets the retries of the datagrams in flight to zero, so the ACK of one of them after the down state counts as the ACK of a first send
+- expected / actual: only first sends measure the RTT / one sample spans the whole outage: the RTO stays near RTO_MAX and the congestion window stops growing for about that long
+- fix: task 15.4, repeated_datagrams_give_no_rtt_sample
+
+## D-29 [x] core: a record cut off by a down state never completes by push
+- found: 2026-12-22, task 15.4 | repro: a record is partly sent, as fragments or re-cut to a lower MTU, when contact is lost, and contact returns in the same session; `Peer::lose` drops the unsent rest, but the fragments in flight make `Peer::holds` true and the down catch-up skips the record
+- expected / actual: the down catch-up delivers it / the fragments are acknowledged, the rest is never sent, and the record arrives only by sync
+- fix: task 15.4, a_record_cut_off_by_down_arrives_by_push and lost_contact_keeps_the_lowest_recut_push
+
+## D-28 [ ] core: the responder's queue of SYNC replies has no bound
+- found: 2026-12-22, review of task 15.3 (from the code, no test yet; older than block 15) | repro: a malicious member never acknowledges and repeats OPEN with a manifest serial or hash unlike ours, which resets `Answer` and its SYNC_QUERIES count, with up to SYNC_QUERIES DESCs after each; `rtsk-core/src/node/sync.rs` `answer` queues every reply in `Peer::syncs`, and `Peer::lose` keeps them
+- expected / actual: the replies waiting for one member are bounded / they grow without limit while its datagrams keep restoring contact, each with its vertex and `after` since 15.3
+- fix:
+
+## D-27 [x] core: a fragment refused for lack of an assembly slot is acknowledged and never sent again
+- found: 2026-12-22, review of task 14.4 (from the code, no test yet; older than block 14) | repro: one sender has REASSEMBLY_PER_PEER (4) incomplete assemblies at the receiver and sends a FRAG of a fifth record; `rtsk-core/src/node.rs` `message` calls `Peer::receive`, which puts the ID into the ACK set, before `data` refuses the fragment as `reassembly`
+- expected / actual: the sender repeats the fragment until a slot is free / the fragment is acknowledged and lost, the record never completes by push and arrives only by sync, and its other fragments hold a slot for REASSEMBLY_TIMEOUT; a large MTU drop makes it more likely, as many records turn into fragments at once
+- fix: task 15.2, a_fragment_without_a_slot_is_sent_again and a_full_reassembly_budget_keeps_the_pair_up
+
+## D-26 [x] core: re-cut fragments of a finished record open an assembly that never completes
+- found: 2026-12-22, review of task 14.4 (from the code, no test yet) | repro: a record arrives, is refused (`stale`, `quota`, ...) or replaced by a newer version, its ACK is lost and the route MTU drops: the sender's one-byte filler or re-cut tail comes after it; `rtsk-core/src/node.rs` `data` ignores only fragments of records the base holds now (`Db::holds`)
+- expected / actual: the fragments are ignored / they open an assembly of the full record length that holds one of the sender's 4 slots and its share of REASSEMBLY_MAX for REASSEMBLY_TIMEOUT (30 s)
+- fix: task 15.1, late_fragments_of_a_refused_record_open_no_assembly and late_fragments_of_a_replaced_record_open_no_assembly
+
+## D-25 [x] core: a SYNC reply numbered before the route MTU drops is lost on every retry
+- found: 2026-12-22, review of task 14.4 | repro: a NODE or FLAT reply larger than the new MTU is in flight or in `Peer::syncs` when the route MTU drops; `rtsk-core/src/peer.rs` `recut` skips flights without a record job, and queued SYNC frames were sized when they were built
+- expected / actual: the reply arrives in the same session, as records do since 14.4 / every retry is lost, the peer is marked down after RETRIES (about 12 s) and the sync fails; docs/PROTOCOL.md Delivery no longer describes this limit
+- fix: task 15.3, a_lower_mtu_rebuilds_sync_replies and a_late_original_of_a_rebuilt_reply_is_ignored
+
 ## D-24 [x] core: a ring partner can keep a node's first sync incomplete
 - found: 2026-12-22, review of SYNC_LONG in block 13 | repro: a malicious ring partner answers each first sync of a new or data-lost node slowly enough to end it incomplete (SYNC_QUERIES or SYNC_LONG) instead of failed; `rtsk-core/src/node/sync.rs` walks the ring only after a failure, so the next attempt goes to the same partner
 - expected / actual: the node reaches a complete first sync with another member / it stays in first-contact mode, and without its seq file it cannot sign, as long as the partner wants

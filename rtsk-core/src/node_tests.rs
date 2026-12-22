@@ -1975,3 +1975,184 @@ pub(crate) fn signed(k: u8, seq: u64, path: &str, value: &[u8], expires: u64) ->
     )
     .unwrap()
 }
+
+#[test]
+fn late_fragments_of_a_refused_record_open_no_assembly() {
+    let (a, mut b) = pair();
+    let r = signed(1, 1, "x", &[7; 1000], 100);
+    b.ingest(&signed(1, 2, "x", b"new", 100).raw).unwrap();
+    b.data(a.db.own, &Msg::Rec(1, vec![r.raw.to_vec()]))
+        .unwrap();
+    assert!(!b.db.holds(&r.hash));
+    b.data(
+        a.db.own,
+        &Msg::Frag(2, r.hash, r.raw.len() as u32, 0, vec![r.raw[0]]),
+    )
+    .unwrap();
+    assert_eq!(b.assembly_bytes(), 0);
+}
+
+#[test]
+fn late_fragments_of_a_replaced_record_open_no_assembly() {
+    let (a, mut b) = pair();
+    let r = signed(1, 1, "x", &[7; 1000], 100);
+    let n = r.raw.len() as u32;
+    b.data(a.db.own, &Msg::Frag(1, r.hash, n, 0, r.raw.to_vec()))
+        .unwrap();
+    assert!(b.db.holds(&r.hash));
+    b.ingest(&signed(1, 2, "x", b"new", 100).raw).unwrap();
+    assert!(!b.db.holds(&r.hash));
+    b.data(a.db.own, &Msg::Frag(2, r.hash, n, 1, r.raw[1..].to_vec()))
+        .unwrap();
+    assert_eq!(b.assembly_bytes(), 0);
+}
+
+#[test]
+fn a_fragment_without_a_slot_is_sent_again() {
+    let (mut a, mut b) = pair();
+    pump(&mut a, &mut b, 10000);
+    // Grow the window so all ten fragments leave before any ACK.
+    for i in 0..10 {
+        let t = 11000 + i * 400;
+        a.publish(ms(t), a.db.own, "warm", b"x", &[], true, None)
+            .unwrap();
+        pump(&mut a, &mut b, t);
+    }
+    a.route_mtu(ms(15000), addr(3), 700);
+    a.out.clear();
+    let paths = ["a", "b", "c", "d", "e"];
+    for path in paths {
+        a.publish(ms(15000), a.db.own, path, &[7; 1000], &[], true, None)
+            .unwrap();
+    }
+    let fragments: Vec<_> = sent(&mut a)
+        .into_iter()
+        .filter(|(_, b)| b[1] == FRAG)
+        .collect();
+    assert_eq!(fragments.len(), 10);
+    // Lose every second fragment. Four first halves occupy all slots.
+    for (_, bytes) in fragments.into_iter().step_by(2) {
+        b.udp(ms(15000), addr(1), &bytes);
+    }
+    for i in 0..5 {
+        pump_pushes(&mut a, &mut b, 15001 + 400 * i);
+    }
+    for path in paths {
+        assert_eq!(b.db.get(a.db.own, path).unwrap().value(), [7; 1000]);
+    }
+    assert_eq!(b.assembly_bytes(), 0);
+}
+
+#[test]
+fn a_full_reassembly_budget_keeps_the_pair_up() {
+    let (mut a, mut b) = pair();
+    pump(&mut a, &mut b, 10000);
+    for i in 0..100 {
+        let m = Msg::Frag(1, [0; 16], MAX_RECORD as u32, 0, vec![1]);
+        if b.net.assemblies.push([i; 16], 11000, &m).is_err() {
+            break;
+        }
+    }
+    assert!(REASSEMBLY_MAX - b.assembly_bytes() < MAX_RECORD * 9 / 8);
+    let peer = a.db.own;
+    let m = Msg::Frag(100, [9; 16], MAX_RECORD as u32, 0, vec![1]);
+    assert_eq!(b.message(peer, m.clone()), Err(Reason::Reassembly));
+    // The receiver already took the ID and acknowledges every retry.
+    assert_eq!(b.message(peer, m), Ok(()));
+    let p = b.net.peers.get_mut(&peer).unwrap();
+    assert!(matches!(p.ack(11001,100,true),Some(Msg::Ack(ids,_)) if ids.contains(&(100,1))));
+    assert!(!p.down);
+}
+
+/// Contact is lost while a record is only partly on its way, once as
+/// plain fragments and once re-cut to a lower MTU, and comes back in the
+/// same session after the handshake attempts ended. The rest of the record
+/// was dropped, so the down catch-up sends it again (D-29).
+#[test]
+fn a_record_cut_off_by_down_arrives_by_push() {
+    for mtu in [ROUTE, 700] {
+        let (mut a, mut b) = pair();
+        pump(&mut a, &mut b, 10000);
+        let (own, peer) = (a.db.own, b.db.own);
+        let session = tag(&a, peer);
+        a.out.clear();
+        a.publish(ms(11000), own, "big", &[42; 40_000], &[], true, None)
+            .unwrap();
+        a.route_mtu(ms(11001), addr(3), mtu);
+        let mut t = 11002;
+        while !a.net.peers[&peer].down || a.net.links[&peer].series.is_some() {
+            a.tick(ms(t));
+            a.out.clear();
+            t += 20;
+            assert!(t < 100_000);
+        }
+        b.out.clear();
+        b.at(ms(t));
+        b.ack_now(own);
+        for (_, d) in sent(&mut b) {
+            a.udp(ms(t), addr(3), &d);
+        }
+        assert!(!a.net.peers[&peer].down);
+        for i in 0..20 {
+            pump_pushes(&mut a, &mut b, t + 400 * i);
+        }
+        assert_eq!(tag(&a, peer), session);
+        let got = b.db.get(own, "big").expect("arrived by push");
+        assert_eq!(got.value(), [42; 40_000]);
+        assert_eq!(b.assembly_bytes(), 0);
+    }
+}
+/// The same with more records than the receiver assembles at once and an
+/// MTU drop during the outage: the fillers take one slot, so the catch-up
+/// gets through at once.
+#[test]
+fn many_records_cut_off_by_down_arrive_after_an_mtu_drop() {
+    let (mut a, mut b) = pair();
+    pump(&mut a, &mut b, 10000);
+    let (own, peer) = (a.db.own, b.db.own);
+    let session = tag(&a, peer);
+    // Grow the window so fragments of every record leave.
+    for i in 0..16 {
+        let t = 11000 + i * 400;
+        a.publish(ms(t), own, "warm", b"x", &[], true, None)
+            .unwrap();
+        pump(&mut a, &mut b, t);
+    }
+    a.out.clear();
+    for i in 0..8 {
+        a.publish(
+            ms(18000),
+            own,
+            &format!("r{i}"),
+            &[7; 2000],
+            &[],
+            true,
+            None,
+        )
+        .unwrap();
+    }
+    assert_eq!(sizes(&a, addr(3), FRAG).len(), 16);
+    let mut t = 18020;
+    while !a.net.peers[&peer].down || a.net.links[&peer].series.is_some() {
+        a.tick(ms(t));
+        a.out.clear();
+        t += 20;
+        assert!(t < 100_000);
+    }
+    a.route_mtu(ms(t), addr(3), 600);
+    b.out.clear();
+    b.at(ms(t));
+    b.ack_now(own);
+    for (_, d) in sent(&mut b) {
+        a.udp(ms(t), addr(3), &d);
+    }
+    for i in 0..5 {
+        pump_pushes(&mut a, &mut b, t + 400 * i);
+    }
+    assert_eq!(tag(&a, peer), session);
+    for i in 0..8 {
+        let r = b.db.get(own, &format!("r{i}")).expect("arrived by push");
+        assert_eq!(r.value(), [7; 2000]);
+    }
+    assert_eq!(b.assembly_bytes(), 0);
+}

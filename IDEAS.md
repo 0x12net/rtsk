@@ -194,3 +194,15 @@ why, keep the entry so it is not proposed again).
   so a network started cold does not refuse itself)
 - cost / risk: a wire change in OPEN and a busy rule; risk of slower
   first syncs at a cold start of many nodes
+
+## IDEA-16 [ ] No re-cut for an address whose MTU is not known yet (2026-12-22)
+- problem: when a member moves to a new address, `Node::size` returns
+  MTU_MIN (576) until the host's probe answers, `Peer::poll` takes that for
+  an MTU drop, and every datagram in flight above 576 bytes is re-cut and
+  sent again even if the new route is as large as the old one (review of
+  task 14.4, from the code; traffic not measured)
+- idea: re-cut only at a probed size; until the probe answers send new
+  datagrams at MTU_MIN and leave the flight as it is; PROTOCOL.md Delivery
+- cost / risk: small, core only, no wire change; a flight that does not fit
+  the new route waits for the probe's answer
+- decision:

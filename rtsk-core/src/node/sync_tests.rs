@@ -541,10 +541,16 @@ fn kept_expired_records() {
     a.tick(ms(101_000));
     assert!(a.db.get(own, "short").is_some() && a.db.tree.own(&own, "short").is_none());
     let v = vec![own.to_vec()];
-    assert_eq!(a.describe(&v, &[], 1200), Op::Flat(vec![]));
+    assert_eq!(
+        Node::describe(&a.db.tree, &v, &[], 1200).0,
+        Op::Flat(vec![])
+    );
     let mut a = restart_from(&a, &a.snapshot(), 5, 102_000);
     assert!(a.db.get(own, "short").is_some() && a.db.tree.own(&own, "short").is_none());
-    assert_eq!(a.describe(&v, &[], 1200), Op::Flat(vec![]));
+    assert_eq!(
+        Node::describe(&a.db.tree, &v, &[], 1200).0,
+        Op::Flat(vec![])
+    );
     // A WANT of it sends nothing.
     session(&mut a, own);
     a.udp(
@@ -924,4 +930,114 @@ fn the_refusal_memory() {
     assert_eq!(a.sync.refused.len(), REFUSED_MAX);
     assert!(!a.sync.refused.under(&topic(&b, "f/0"), 20));
     assert!(a.sync.refused.under(&topic(&b, "f/1"), 20));
+}
+
+#[test]
+fn sync_queries_fit_the_smallest_mtu() {
+    // The longest request topic, plus the author and a full after segment.
+    let path = format!(
+        "_to/{}/{}/{}/{}/{}",
+        "a".repeat(32),
+        "b".repeat(64),
+        "c".repeat(64),
+        "d".repeat(64),
+        "e".repeat(60)
+    );
+    assert_eq!(path.len(), 292);
+    let v = topic(&[1; 16], &path);
+    for op in [
+        Op::Open(1, [1; 16]),
+        Op::Desc(v.clone(), vec![b'a'; 64]),
+        Op::Want(v, true),
+        Op::Root(1, [1; 16], true),
+        Op::Done,
+    ] {
+        let m = Msg::Sync(1, if op.query() { 0 } else { 2 }, op);
+        let bytes = m.encode([1; 16], [2; 4], 1, &[3; 32]);
+        assert!(bytes.len() <= MTU_MIN);
+        assert_eq!(
+            Msg::parse(&bytes, MTU_MIN, |_| Ok(Some([3; 32])))
+                .unwrap()
+                .1,
+            m
+        );
+    }
+}
+
+#[test]
+fn a_lower_mtu_rebuilds_sync_replies() {
+    for flat in [true, false] {
+        for queued in [true, false] {
+            resized_sync(flat, queued, false);
+        }
+    }
+}
+#[test]
+fn a_late_original_of_a_rebuilt_reply_is_ignored() {
+    resized_sync(true, false, true);
+}
+fn resized_sync(flat: bool, queued: bool, late: bool) {
+    let (mut a, mut b) = pair();
+    pump(&mut a, &mut b, 10000);
+    calm(&mut a);
+    calm(&mut b);
+    let (x, y) = (a.db.own, b.db.own);
+    let session = tag(&a, y);
+    for i in 0..if flat { 10 } else { 23 } {
+        b.db.accept(version(3, 2000 + i, &format!("item{i:040}"), false), 11)
+            .unwrap();
+    }
+    let v = vec![y.to_vec()];
+    let original = Node::describe(&b.db.tree, &v, &[], ROUTE).0;
+    assert_eq!(matches!(original, Op::Flat(_)), flat);
+    assert!(matches!(
+        Node::describe(&b.db.tree, &v, &[], MTU_MIN).0,
+        Op::Node(true, ..)
+    ));
+    a.out.clear();
+    b.out.clear();
+    a.begin(y);
+    // OPEN and the root DESC. Stop at the DESC of the changed author.
+    exchange(&mut a, &mut b, 11000);
+    exchange(&mut a, &mut b, 11020);
+    let run = a.sync.run.as_ref().unwrap();
+    let q = *run
+        .open
+        .iter()
+        .find(|(_, (query, _))| *query == Query::Desc(v.clone(), vec![]))
+        .unwrap()
+        .0;
+    // Deliver the request up to the point just before the responder flushes.
+    a.out.clear();
+    assert!(b.net.peers.get_mut(&x).unwrap().receive(q, 11021).unwrap());
+    b.answer(x, q, Op::Desc(v, vec![])).unwrap();
+    let mut old = None;
+    if !queued {
+        b.flush(x);
+        old = sent(&mut b).into_iter().find(|(_, d)| d.len() > MTU_MIN);
+        assert!(old.is_some());
+    }
+    b.route_mtu(ms(11022), addr(1), MTU_MIN);
+    for t in (11023..16000).step_by(20) {
+        b.tick(ms(t));
+        for (_, bytes) in sent(&mut b) {
+            assert!(bytes.len() <= MTU_MIN);
+            a.udp(ms(t), addr(3), &bytes);
+        }
+        if late && let Some((_, bytes)) = old.take() {
+            let before = a.sync.run.as_ref().unwrap().queries;
+            assert!(!a.sync.run.as_ref().unwrap().open.contains_key(&q));
+            let drops = a.diag.get("drop.sync").copied();
+            a.udp(ms(t), addr(3), &bytes);
+            assert_eq!(a.diag.get("drop.sync").copied(), drops);
+            assert_eq!(a.sync.run.as_ref().unwrap().queries, before);
+        }
+        step_at(&mut a, &mut b, ms(t));
+        if a.sync.run.is_none() {
+            break;
+        }
+    }
+    assert_eq!(ends(&a), ["complete"]);
+    assert_eq!(tag(&a, y), session);
+    assert_eq!(hashes(&a), hashes(&b));
 }

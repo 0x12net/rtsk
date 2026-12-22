@@ -311,7 +311,10 @@ impl Node {
             return;
         }
         let ack = p.ack(self.now, self.input_free.min(INPUT_QUEUE) as u16, false);
-        let list = p.poll(self.now, mtu);
+        let mut list = p.rebuild(self.now, mtu, |v, after| {
+            Self::describe(&self.db.tree, v, after, mtu)
+        });
+        list.extend(p.poll(self.now, mtu));
         if p.down {
             self.down(a, Some(to));
             self.connect(a)

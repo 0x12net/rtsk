@@ -436,7 +436,9 @@ impl Node {
             Msg::Rec(_, l) => l.clone(),
             // The original may have arrived before the MTU drop.
             // Its re-cut tails must not occupy an assembly slot.
-            Msg::Frag(_, h, ..) if self.db.holds(h) => {
+            Msg::Frag(_, h, ..)
+                if self.db.holds(h) || self.net.assemblies.seen(a, *h, self.now) =>
+            {
                 self.net.assemblies.discard(a, *h);
                 return Ok(());
             }
@@ -451,6 +453,7 @@ impl Node {
             if self.excluded() {
                 break;
             }
+            self.net.assemblies.delivered(a, hash(&b), self.now);
             if let Err(e) = self.ingest(&b) {
                 self.drop_event(e);
             }
@@ -473,6 +476,16 @@ impl Node {
             t.heard.push((a, m.clone()))
         }
         let p = self.net.peers.entry(a).or_default();
+        // Leave the ID open for a retry only when this sender can free
+        // a slot. Duplicates still need an ACK, even with all slots full.
+        if let Msg::Frag(n, h, ..) = &m
+            && p.fresh(*n)
+            && self.net.assemblies.blocked(a, *h)
+            && !self.db.holds(h)
+            && !self.net.assemblies.seen(a, *h, self.now)
+        {
+            return Err(Reason::Reassembly);
+        }
         let fresh = match m.number() {
             Some(n) => p.receive(n, self.now)?,
             None => true,
@@ -480,9 +493,9 @@ impl Node {
         // A fresh numbered datagram shows the partner at work: a WANT
         // answered by a long stream of records restarts its wait.
         // Contact is restored by a packet the window takes. The down
-        // catch-up is queued before the packet is handled: the pushes it
-        // still holds in flight are not queued again, also if the packet
-        // acknowledges them.
+        // catch-up is queued before the packet is handled: the pushes
+        // still in flight as whole records are not queued again, also if
+        // the packet acknowledges them. Those in fragments are (D-29).
         let up = std::mem::replace(&mut p.down, false);
         if up {
             self.log("up", json!({"peer":hex(&a)}));

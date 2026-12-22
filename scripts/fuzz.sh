@@ -5,12 +5,12 @@
 #   fuzz/corpus/ (git-ignored). No sanitizer: the parsers are safe Rust,
 #   so bounds and overflow checks catch what AddressSanitizer would, and
 #   the targets run about three times faster. Targets: record snapshot manifest mqtt ws
-#   datagram. A crash leaves its input in fuzz/artifacts/<target>/; replay
+#   datagram sync sub. A crash leaves its input in fuzz/artifacts/<target>/; replay
 #   it with `cargo +nightly fuzz run <target> <file>` in the repository root.
 #   Not part of check.sh.
 set -eu
 cd "$(git rev-parse --show-toplevel)"
-targets="record snapshot manifest mqtt ws datagram"
+targets="record snapshot manifest mqtt ws datagram sync sub"
 target=${1:-}
 seconds=${2:-600}
 case " $targets " in

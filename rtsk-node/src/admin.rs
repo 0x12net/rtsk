@@ -60,6 +60,7 @@ pub fn execute(mut a: Args) -> Result<(), String> {
             v: 1,
             network,
             serial: 0,
+            sync: None,
             root_keys: vec![],
             nodes: vec![],
         };
@@ -223,6 +224,7 @@ fn default_signer_after_rotation() {
         network: "a".into(),
         root_keys: vec![hex(k.verifying_key().as_bytes())],
         serial: 1,
+        sync: None,
         nodes: vec![],
     };
     assert_eq!(default_signer(tmp.path(), &m).unwrap(), k);

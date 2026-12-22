@@ -53,10 +53,9 @@ reasons! {
     Manifest = "manifest",
     /// A manifest not signed by a trusted root.
     Root = "root",
-    /// A stream datagram that matches no open WANT.
-    Stream = "stream",
-    /// A DONE above what signed records establish.
-    Unverified = "unverified",
+    /// A sync frame outside a running sync, beyond its limits or that does
+    /// not fit its query.
+    Sync = "sync",
     /// Reassembly limits exceeded.
     Reassembly = "reassembly",
     /// A snapshot whose checksum does not match.
@@ -93,12 +92,13 @@ impl From<Reason> for String {
 }
 pub type Check<T> = Result<T, Reason>;
 const DOMAIN: &[u8] = b"rtsk-record-v1";
+/// The fixed fields and the signature of a record with an empty path.
+pub const RECORD_MIN: usize = 106;
 #[derive(Clone, Debug)]
 pub struct Record {
     pub raw: Arc<[u8]>,
     pub author: Id,
     pub seq: u64,
-    pub prev: u64,
     pub expires: u64,
     pub flags: u8,
     pub path: String,
@@ -123,6 +123,11 @@ pub fn valid_path(s: &str, pattern: bool) -> bool {
                     && p.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)))
         })
+}
+/// The node's own service records: written from the node reserve, outside
+/// the topic quota.
+pub fn reserved(path: &str) -> bool {
+    matches!(path, "_node" | "_sub")
 }
 pub fn target(s: &str) -> Option<(Id, &str)> {
     let (a, p) = s.strip_prefix("_to/")?.split_once('/')?;
@@ -190,13 +195,13 @@ pub fn check_props(props: &[u8]) -> Check<()> {
     Ok(())
 }
 impl Record {
-    pub fn sign(key: &SigningKey, seq: u64, prev: u64, w: Write<'_>) -> Check<Self> {
+    pub fn sign(key: &SigningKey, seq: u64, w: Write<'_>) -> Check<Self> {
         if w.value.len() > VALUE_MAX || w.props.len() > PROPS_MAX || w.path.len() > 292 {
             return Err(Reason::Format);
         }
         let mut b = vec![1, w.flags];
         b.extend(id(key.verifying_key().as_bytes()));
-        for x in [seq, prev, w.expires] {
+        for x in [seq, w.expires] {
             b.extend(x.to_be_bytes())
         }
         b.extend((w.path.len() as u16).to_be_bytes());
@@ -209,7 +214,7 @@ impl Record {
         Self::parse(&b)
     }
     pub fn parse(b: &[u8]) -> Check<Self> {
-        if b.len() > MAX_RECORD || b.len() < 114 {
+        if b.len() > MAX_RECORD || b.len() < RECORD_MIN {
             return Err(Reason::Format);
         }
         let mut r = Reader(b);
@@ -219,12 +224,11 @@ impl Record {
         let flags = r.byte()?;
         let author = r.array()?;
         let seq = r.long()?;
-        let prev = r.long()?;
         let expires = r.long()?;
         let p = r.string()?;
         if flags > 3
-            || seq <= prev
-            || !(matches!(p, "_manifest" | "_node")
+            || seq == 0
+            || !(matches!(p, "_manifest" | "_node" | "_sub")
                 || valid_path(p, false)
                 || target(p).is_some_and(|(_, t)| valid_path(t, false)))
         {
@@ -246,7 +250,6 @@ impl Record {
             author,
             flags,
             seq,
-            prev,
             expires,
             path: p.into(),
             raw: b.into(),
@@ -299,8 +302,7 @@ mod tests {
                 "quota",
                 "manifest",
                 "root",
-                "stream",
-                "unverified",
+                "sync",
                 "reassembly",
                 "checksum",
                 "truncated snapshot",
@@ -351,7 +353,6 @@ mod tests {
         let r = Record::sign(
             &key,
             1,
-            0,
             Write {
                 path: "a/b",
                 value: b"v",

@@ -44,9 +44,14 @@ class Delivery(unittest.TestCase):
         self.assertEqual((r["p50_ms"],r["p99_ms"],r["within_6s"]),(5,6001,1))
         self.assertIsNone(scenario.mixed_stats({},set(),{"s"})["p99_ms"])
 
-    def test_convergence_needs_marks_and_digest(self):
-        a={"summary":"h","marks":{"a":2}}
-        for other in [dict(a,summary="g"),dict(a,marks={"a":1})]:
+    def test_convergence_bound(self):
+        scenario.args = scenario.argparse.Namespace(sync=10)
+        # 2D + 1 sync periods, D = ceil((N - 1) / 2).
+        self.assertEqual([scenario.bound(n) for n in (2, 3, 5, 30, 31)], [30, 30, 50, 310, 310])
+
+    def test_convergence_needs_equal_roots(self):
+        a={"summary":"h","synced":True}
+        for other in [dict(a,summary="g"),dict(a,synced=False)]:
             with patch.object(scenario,"status_of",side_effect=[a,other]), \
                  patch.object(scenario.time,"monotonic",side_effect=[0,2]), \
                  patch.object(scenario.time,"sleep"), self.assertRaises(RuntimeError):
@@ -72,12 +77,24 @@ class Spoof(unittest.TestCase):
 
     def test_expected_reason_follows_the_receiver(self):
         known = {self.a, self.b}
-        body = spoof.bodies(bytes(120), [self.a])
-        for kind in range(1, 8):
-            forged = spoof.forged(kind, self.a, body[kind])
+        forgeries = spoof.bodies(bytes(120), [self.a])
+        body = dict(forgeries)
+        # Every SYNC op is forged; a wrong MAC is checked before the body.
+        ops = [b[8] for k, b in forgeries if k == spoof.SYNC]
+        self.assertEqual(ops, list(range(1, 8)))
+        for kind, b in forgeries:
+            if kind > spoof.SYNC:
+                continue
+            forged = spoof.forged(kind, self.a, b)
+            stranger = spoof.forged(kind, self.c, b)
+            if kind == spoof.UNUSED:
+                # Types 5 to 7 are unused: `format` whoever the sender.
+                for x in (forged, stranger):
+                    self.assertEqual(spoof.expected(x, known, current=True), "format")
+                continue
             self.assertEqual(spoof.expected(forged, known), "session")
             self.assertEqual(spoof.expected(forged, known, current=True), "mac")
-            self.assertEqual(spoof.expected(spoof.forged(kind, self.c, body[kind]), known), "member")
+            self.assertEqual(spoof.expected(stranger, known), "member")
         # INIT, RESP and CONF: fixed size and fields; an INIT is answered.
         self.assertEqual(spoof.expected(spoof.forged(8, self.a, body[8]), known), "format")
         self.assertIsNone(spoof.expected(spoof.init(self.a), known))
@@ -125,14 +142,16 @@ class Spoof(unittest.TestCase):
         self.assertNotIn(ip[1], {p["dst"] for p in packets})
         counted = sum(sum(e.values()) for e in expect.values()) + replies
         self.assertEqual(counted, len(packets))
-        # Node 2: from each of two sources 10 forged types in a random
-        # session and 7 in the captured one, a wrong version, a short header,
-        # an INIT with a nonzero tail; from the attacker 10 types under an
-        # unknown ID (the bad INIT is `format` first) and an INIT; the
-        # captured REC 1->2 and RESP 3->2 replayed twice each; and the RESP
-        # to the INIT it sent node 3 from its own address.
-        self.assertEqual(expect[2], {"session": 14, "mac": 14, "replay": 9, "format": 5,
-                                     "version": 2, "member": 10})
+        # Node 2: from each of two sources REC, FRAG, ACK and the seven SYNC
+        # ops in a random session and in the captured one, the unused type 5
+        # (`format`) in both, an INIT with a nonzero tail, RESP and CONF, a
+        # wrong version, a short header and an INIT; from the attacker the
+        # same 14 forgeries under an unknown ID (type 5 and the bad INIT are
+        # `format` first) and an INIT; the captured REC 1->2 and RESP 3->2
+        # replayed twice each; and the RESP to the INIT it sent node 3 from
+        # its own address.
+        self.assertEqual(expect[2], {"session": 20, "mac": 20, "replay": 9, "format": 10,
+                                     "version": 2, "member": 13})
         # The INITs from members' addresses come back to them as RESPs.
         self.assertEqual(expect[1], {"replay": 3})
         # The attacker gets a RESP for each INIT naming a member it sent:
@@ -142,7 +161,7 @@ class Spoof(unittest.TestCase):
         self.assertEqual({p["src"] for p in replays}, {ip[1], evil})
         # After node 1 restarted its captured sessions are gone.
         _, after, _ = spoof.plan(captured, ip, member, [2, 3], evil, restarted={1})
-        self.assertEqual((after[2]["mac"], after[2]["session"]), (7, 14+7+2))
+        self.assertEqual((after[2]["mac"], after[2]["session"]), (10, 20+10+2))
         with self.assertRaises(RuntimeError):
             spoof.plan(captured[3:], ip, member, [2], evil)
 

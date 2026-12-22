@@ -49,6 +49,7 @@ pub fn manifest() -> Manifest {
         v: 1,
         network: "n".into(),
         serial: 1,
+        sync: None,
         root_keys: roots(),
         nodes: vec![
             member(
@@ -109,7 +110,6 @@ pub fn record(i: u8, seq: u64, path: &str, value: &[u8], props: &[u8], flags: u8
     Record::sign(
         &key(i),
         seq,
-        seq - 1,
         Write {
             path,
             value,
@@ -177,7 +177,8 @@ impl Sealer {
         );
         [init, conf]
     }
-    fn session_key(&self) -> pair::Key {
+    /// The session key of the sealer, to open its datagrams again.
+    pub fn session_key(&self) -> pair::Key {
         pair::session_key(&self.shared, peer(), own(), &self.init, &self.resp)
     }
     /// A datagram of `kind` with `body`. INIT gets no MAC, RESP the static

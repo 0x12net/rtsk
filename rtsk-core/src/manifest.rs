@@ -34,8 +34,23 @@ pub struct Manifest {
     pub network: String,
     #[serde(default, skip_serializing_if = "zero")]
     pub serial: u64,
+    /// Sync period in seconds; absent means `SYNC_DEFAULT`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub sync: Option<u64>,
     pub root_keys: Vec<String>,
     pub nodes: Vec<Member>,
+}
+/// Default sync period in seconds and its bounds.
+pub const SYNC_DEFAULT: u64 = 60;
+pub const SYNC_MIN: u64 = 10;
+pub const SYNC_MAX: u64 = 3600;
+/// A present field must hold a value: `null` is not "absent".
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(d).map(Some)
 }
 pub fn valid_name(s: &str) -> bool {
     (1..=63).contains(&s.len())
@@ -96,12 +111,17 @@ impl Manifest {
     pub fn member(&self, a: Id) -> Option<&Member> {
         self.nodes.iter().find(|m| m.id() == a)
     }
+    /// The sync period of the network in seconds.
+    pub fn sync_period(&self) -> u64 {
+        self.sync.unwrap_or(SYNC_DEFAULT)
+    }
     pub fn validate(&self) -> Result<(), String> {
         if self.v != 1
             || self.serial == 0
             || !valid_name(&self.network)
             || !(1..=8).contains(&self.root_keys.len())
             || !(1..=250).contains(&self.nodes.len())
+            || !self.sync.is_none_or(|s| (SYNC_MIN..=SYNC_MAX).contains(&s))
         {
             return Err("invalid manifest header or member count".into());
         }
@@ -156,7 +176,6 @@ impl Manifest {
         Ok(Record::sign(
             key,
             self.serial,
-            0,
             Write {
                 path: "_manifest",
                 expires: 0,
@@ -181,7 +200,6 @@ impl Manifest {
             || r.value().len() > MANIFEST_MAX
             || r.flags != 0
             || r.expires != 0
-            || r.prev != 0
             || !r.props().is_empty()
             || !r.verify(&k)
         {
@@ -239,6 +257,33 @@ mod tests {
         assert!(!accepts(&members, [9; 16], &to("cmd")));
         members.get_mut(&b).unwrap().accept_to.clear();
         assert!(!accepts(&members, a, &to("cmd")));
+    }
+    fn sample(sync: &str) -> String {
+        let k = |i: u8| hex(SigningKey::from_bytes(&[i; 32]).verifying_key().as_bytes());
+        format!(
+            r#"{{"v":1,"network":"a","serial":1{sync},"root_keys":["{}"],"nodes":[{{"key":"{}","name":"n"}}]}}"#,
+            k(1),
+            k(2)
+        )
+    }
+    /// `sync` is optional (default 60 s) and bounded to 10..=3600 whole seconds.
+    #[test]
+    fn sync_period_schema() {
+        let load = |s: &str| {
+            serde_json::from_str::<Manifest>(&sample(s))
+                .map_err(|e| e.to_string())
+                .and_then(|m| m.validate().map(|_| m))
+        };
+        assert_eq!(load("").unwrap().sync_period(), 60);
+        assert_eq!(load(",\"sync\":10").unwrap().sync_period(), 10);
+        assert_eq!(load(",\"sync\":3600").unwrap().sync_period(), 3600);
+        for bad in ["9", "3601", "0", "-10", "60.5", "\"60\"", "null", "[]"] {
+            assert!(load(&format!(",\"sync\":{bad}")).is_err(), "{bad}");
+        }
+        let m = load(",\"sync\":30").unwrap();
+        assert!(serde_json::to_string(&m).unwrap().contains("\"sync\":30"));
+        let m = load("").unwrap();
+        assert!(!serde_json::to_string(&m).unwrap().contains("sync"));
     }
     #[test]
     fn names() {

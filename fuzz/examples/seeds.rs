@@ -1,6 +1,9 @@
 //! Writes the seed corpora, built like the inputs of the unit tests, into
 //! `<dir>/<target>/` (default `fuzz/corpus`): `cargo run --example seeds [dir]`.
-use rtsk_core::{id::*, wire::Msg};
+use rtsk_core::{
+    id::*,
+    wire::{Msg, Op},
+};
 use rtsk_fuzz::*;
 use std::{fs, path::Path};
 
@@ -162,20 +165,38 @@ fn datagrams() -> Vec<Vec<u8>> {
         Msg::Init([6; 16]),
         Msg::Resp([1; 16], [2; 16]),
         Msg::Conf([5; 16], [3; 16]),
-        Msg::Rec(1, 0, vec![raw(0)]),
-        Msg::Rec(2, 0, vec![raw(1), raw(2)]),
-        Msg::Rec(3, 0, vec![raw(3)]),
-        Msg::Rec(4, 0, vec![raw(4)]),
-        Msg::Frag(5, 0, h, len, 0, big.raw[..1000].to_vec()),
-        Msg::Frag(5, 0, h, len, 1000, big.raw[1000..2000].to_vec()),
-        Msg::Frag(5, 0, h, len, 2000, big.raw[2000..].to_vec()),
+        Msg::Rec(1, vec![raw(0)]),
+        Msg::Rec(2, vec![raw(1), raw(2)]),
+        Msg::Rec(3, vec![raw(3)]),
+        Msg::Rec(4, vec![raw(4)]),
+        Msg::Frag(5, h, len, 0, big.raw[..1000].to_vec()),
+        Msg::Frag(5, h, len, 1000, big.raw[1000..2000].to_vec()),
+        Msg::Frag(5, h, len, 2000, big.raw[2000..].to_vec()),
         Msg::Ack(vec![(1, 2), (5, 1)], 3),
-        Msg::Sum([9; 16]),
-        Msg::Full(0, 1, vec![(peer(), 5), (own(), 7)]),
-        Msg::Want(1, peer(), 0),
-        Msg::Want(2, own(), 3),
-        Msg::Rec(7, 1, vec![raw(0)]),
-        Msg::Done(6, 1, peer(), 0, 5),
+        // Queries carry query 0, replies the msg_id they answer.
+        Msg::Sync(6, 0, Op::Open(1, [9; 16])),
+        Msg::Sync(7, 0, Op::Desc(vec![], vec![])),
+        Msg::Sync(8, 0, Op::Desc(vec![peer().to_vec()], vec![])),
+        Msg::Sync(9, 0, Op::Want(vec![peer().to_vec(), b"a".to_vec()], true)),
+        Msg::Sync(10, 1, Op::Root(1, [9; 16], false)),
+        Msg::Sync(
+            11,
+            2,
+            Op::Node(
+                true,
+                None,
+                vec![(own().to_vec(), [2; 16]), (peer().to_vec(), [1; 16])],
+            ),
+        ),
+        Msg::Sync(
+            12,
+            3,
+            Op::Flat(vec![
+                (String::new(), 5, [3; 16]),
+                ("b/c".into(), 7, [4; 16]),
+            ]),
+        ),
+        Msg::Sync(13, 4, Op::Done),
     ];
     // A RESP seed answers the node's first INIT (control bit 4).
     let control = |m: &Msg| if matches!(m, Msg::Resp(..)) { 16 } else { 0 };
@@ -196,6 +217,50 @@ fn datagrams() -> Vec<Vec<u8>> {
     out
 }
 
+/// The `sync` target: chunks of length and the frame after its msg_id.
+fn syncs() -> Vec<Vec<u8>> {
+    let ops = [
+        Op::Open(1, [9; 16]),
+        Op::Desc(vec![], vec![]),
+        Op::Desc(vec![peer().to_vec()], vec![]),
+        Op::Want(vec![peer().to_vec(), b"a".to_vec()], true),
+        Op::Root(1, [9; 16], false),
+        Op::Node(
+            true,
+            Some((3, [4; 16])),
+            vec![(own().to_vec(), [2; 16]), (peer().to_vec(), [1; 16])],
+        ),
+        Op::Flat(vec![
+            (String::new(), 5, [3; 16]),
+            ("b/c".into(), 7, [4; 16]),
+        ]),
+        Op::Done,
+    ];
+    let chunk = |op: &Op| {
+        let (_, body) = body(&Msg::Sync(1, 0, op.clone()));
+        let mut out = ((body.len() - 4) as u16).to_be_bytes().to_vec();
+        out.extend(&body[4..]);
+        out
+    };
+    let mut out: Vec<Vec<u8>> = ops.iter().map(chunk).collect();
+    out.push(ops.iter().flat_map(chunk).collect());
+    out
+}
+
+fn subs() -> Vec<Vec<u8>> {
+    let me = hex(&own());
+    let vals = [
+        "[]".to_string(),
+        r##"["#"]"##.into(),
+        r##"["#","+/_to/+/#"]"##.into(),
+        format!(r##"["{me}/a/#","{me}/b/+","+/_to/{me}/#"]"##),
+        r##"["+/_x/#","+/a/+/c"]"##.into(),
+    ];
+    vals.iter()
+        .map(|v| format!("{v}\0a/b\0_x/y\0cmd/run\0_to/{me}/q").into_bytes())
+        .collect()
+}
+
 fn main() {
     let dir = std::env::args()
         .nth(1)
@@ -211,6 +276,8 @@ fn main() {
         ("mqtt", mqtt()),
         ("ws", ws()),
         ("datagram", datagrams()),
+        ("sync", syncs()),
+        ("sub", subs()),
     ];
     for (target, seeds) in sets {
         let d = Path::new(&dir).join(target);

@@ -208,7 +208,7 @@ impl Server {
     /// The manifest's names and the delivery gate of its `accept_to` rules.
     pub fn names(&mut self, names: Names, gate: rtsk_mqtt::Gate) {
         let mut broker = self.state.broker.lock().unwrap();
-        broker.names = names;
+        broker.set_names(names);
         broker.gate(gate);
         drop(broker);
         // Waiting sessions recheck what they may now be sent.
@@ -228,6 +228,11 @@ impl Server {
         for (key, n) in self.state.counters.lock().unwrap().iter() {
             out.insert(format!("mqtt.{key}"), *n);
         }
+    }
+    /// The union of the sessions' filters when it may have changed since
+    /// the last call (see [`Broker::changed_filters`]).
+    pub fn filters(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.state.broker.lock().unwrap().changed_filters()
     }
     pub fn origin(&mut self, origin: u64) {
         self.origin = origin

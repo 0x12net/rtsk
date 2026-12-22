@@ -21,8 +21,10 @@ PREFIX = 30   # proto, type, sender, session tag, counter
 MAC = 16
 INIT, RESP, CONF = 8, 9, 10
 HANDSHAKE = 78  # INIT, RESP and CONF
-KINDS = {1: "REC", 2: "FRAG", 3: "ACK", 4: "SUM", 5: "SUMFULL", 6: "WANT", 7: "DONE",
-         8: "INIT", 9: "RESP", 10: "CONF"}
+SYNC = 4
+KINDS = {1: "REC", 2: "FRAG", 3: "ACK", 4: "SYNC", 8: "INIT", 9: "RESP", 10: "CONF"}
+# Types 5 to 7 are unused: `format` before the sender is looked up.
+UNUSED = 5
 PACKET_OUTGOING = 4
 
 
@@ -45,22 +47,40 @@ def init(sender):
     return forged(INIT, sender, os.urandom(16) + bytes(32))
 
 
+def sync(op, fields):
+    """The body of a SYNC query (op 1-3) or reply (op 4-7) with message ID 1."""
+    return struct.pack("!IIB", 1, 0 if op <= 3 else 1, op) + fields
+
+
+def vertex(path):
+    return struct.pack("!H", len(path)) + path
+
+
 def bodies(record, authors):
-    """One body of every type: `record` is a signed record of another member,
-    `authors` the member IDs that SUMFULL claims to hold up to the maximum."""
-    big = 2**64 - 1
-    return {
-        1: struct.pack("!II", 1, 0) + struct.pack("!I", len(record)) + record,
-        2: struct.pack("!II", 1, 0) + os.urandom(16) + struct.pack("!II", 4096, 0) + bytes(512),
-        3: struct.pack("!IHH", 1, 1024, 0),   # acknowledge 1..1024, credit 0
-        4: os.urandom(16),
-        5: bytes([0, 1]) + b"".join(a + big.to_bytes(8, "big") for a in authors),
-        6: struct.pack("!I", 1) + authors[0] + bytes(8),
-        7: struct.pack("!II", 1, 1) + authors[0] + bytes(8) + big.to_bytes(8, "big"),
-        8: os.urandom(16) + b"\1" + bytes(31),  # an INIT ends with 32 zero bytes
-        9: os.urandom(32),                    # RESP for a nonce no series holds
-        10: os.urandom(32),                   # CONF with a wrong responder nonce
-    }
+    """(kind, body) of one forgery of every type and of every SYNC op, and
+    of the unused type 5: `record` is a signed record of another member,
+    `authors` member IDs the sync ops name."""
+    big = (2**64 - 1).to_bytes(8, "big")
+    author = authors[0]
+    return [
+        (1, struct.pack("!II", 1, len(record)) + record),
+        (2, struct.pack("!I", 1) + os.urandom(16) + struct.pack("!II", 4096, 0) + bytes(512)),
+        (3, struct.pack("!IHH", 1, 1024, 0)),   # acknowledge 1..1024, credit 0
+        # OPEN claiming the newest manifest, DESC of the root and WANT of a
+        # whole author; ROOT busy, NODE listing every author, FLAT with a
+        # maximal sequence, DONE.
+        (SYNC, sync(1, big + os.urandom(16))),
+        (SYNC, sync(2, vertex(b"") + bytes(1))),
+        (SYNC, sync(3, vertex(author) + b"\1")),
+        (SYNC, sync(4, big + os.urandom(16) + b"\1")),
+        (SYNC, sync(5, b"\0\0" + b"".join(bytes([16]) + a + os.urandom(16) for a in sorted(authors)))),
+        (SYNC, sync(6, struct.pack("!H", 1) + b"x" + big + os.urandom(16))),
+        (SYNC, sync(7, b"")),
+        (UNUSED, struct.pack("!I", 1) + author + big),
+        (INIT, os.urandom(16) + b"\1" + bytes(31)),  # an INIT ends with 32 zero bytes
+        (RESP, os.urandom(32)),                   # RESP for a nonce no series holds
+        (CONF, os.urandom(32)),                   # CONF with a wrong responder nonce
+    ]
 
 
 def head(datagram):
@@ -76,7 +96,7 @@ def records(datagram):
     h = head(datagram)
     if not h or h[1] != 1:
         return []
-    body, found = datagram[PREFIX + 8:-MAC], []
+    body, found = datagram[PREFIX + 4:-MAC], []
     while len(body) >= 4:
         n = int.from_bytes(body[:4], "big")
         if n > len(body) - 4:
@@ -104,7 +124,7 @@ def expected(datagram, members, current=False, replayed=False):
             counter > 0 if kind == CONF else tag == bytes(4) and counter == 0)
         if not ok or kind == INIT and any(datagram[PREFIX + 16:]):
             return "format"
-    elif not 1 <= kind < INIT or len(datagram) < PREFIX + MAC or counter == 0:
+    elif not 1 <= kind <= SYNC or len(datagram) < PREFIX + MAC or counter == 0:
         return "format"
     if sender not in members:
         return "member"
@@ -126,8 +146,9 @@ def plan(captured, ip, member, targets, evil, sources=4, restarted=()):
     members, `restarted` the nodes restarted since the capture, whose
     sessions are new. Each target gets from the addresses of up to `sources`
     other members a forgery of every type under the member's ID, in a
-    random session and in the captured one, a wrong version, a truncated
-    header and an INIT; from the attacker's address every type under an
+    random session and in the captured one (every SYNC op, and the unused
+    type 5, which is `format`), a wrong version, a truncated header and an
+    INIT; from the attacker's address every type under an
     unknown ID and an INIT under a member's ID; and every captured datagram
     addressed to it, from its original source and from the attacker. An
     INIT is answered with a RESP to its source: a member drops it as
@@ -167,16 +188,16 @@ def plan(captured, ip, member, targets, evil, sources=4, restarted=()):
         k = t % len(others)
         for s in (others[k:] + others[:k])[:sources]:
             rec = next((r for a, r in recs if a != s), None) or recs[0][1]
-            for kind, body in bodies(rec, [member[x] for x in sorted(member)]).items():
+            for kind, body in bodies(rec, [member[x] for x in sorted(member)]):
                 add(ip[s], t, forged(kind, member[s], body))
                 tag = tags.get(frozenset((s, t)))
                 if tag and kind < INIT:
                     add(ip[s], t, forged(kind, member[s], body, tag), current=live(s, t))
-            add(ip[s], t, forged(4, member[s], os.urandom(16), proto=PROTO + 1))
-            add(ip[s], t, header(4, member[s], bytes(4), 1)[:20])
+            add(ip[s], t, forged(SYNC, member[s], sync(7, b""), proto=PROTO + 1))
+            add(ip[s], t, header(SYNC, member[s], bytes(4), 1)[:20])
             add(ip[s], t, init(member[s]))
         stranger = os.urandom(16)
-        for kind, body in bodies(recs[0][1], [stranger]).items():
+        for kind, body in bodies(recs[0][1], [stranger]):
             add(evil, t, forged(kind, stranger, body))
         add(evil, t, init(stranger))
         add(evil, t, init(member[others[0]]))

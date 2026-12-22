@@ -6,6 +6,6 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
-rtsk-core.workspace = true
+rtsk-core = { workspace = true, features = ["adversary"] }
 ed25519-dalek.workspace = true
 serde_json.workspace = true

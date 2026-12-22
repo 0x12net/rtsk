@@ -21,7 +21,7 @@ impl Assemblies {
             .retain(|_, v| now.saturating_sub(v.last) < REASSEMBLY_TIMEOUT)
     }
     pub fn push(&mut self, sender: Id, now: u64, m: &Msg) -> Check<Option<Vec<u8>>> {
-        let Msg::Frag(_, _, h, n, off, chunk) = m else {
+        let Msg::Frag(_, h, n, off, chunk) = m else {
             return Err(Reason::Format);
         };
         let key = (sender, *h);
@@ -74,7 +74,7 @@ impl Assemblies {
 fn fragments() {
     let mut f = Assemblies::default();
     let h = hash(b"abc");
-    let m = |i, b| Msg::Frag(1, 0, h, 3, i, b);
+    let m = |i, b| Msg::Frag(1, h, 3, i, b);
     assert_eq!(f.push(h, 0, &m(1, b"bc".to_vec())), Ok(None));
     assert_eq!(
         f.push(h, 1, &m(0, b"ab".to_vec())),

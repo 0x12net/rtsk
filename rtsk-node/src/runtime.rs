@@ -122,6 +122,7 @@ mod tests {
         let manifest = |serial, roots: Vec<String>| Manifest {
             v: 1,
             network: "trust".into(),
+            sync: None,
             serial,
             root_keys: roots,
             nodes: vec![Member {
@@ -240,6 +241,7 @@ mod tests {
             v: 1,
             network: "seed".into(),
             serial: 1,
+            sync: None,
             root_keys: vec![hex(k(9).verifying_key().as_bytes())],
             nodes: vec![member(1, 7401), member(2, 7402)],
         };
@@ -765,13 +767,9 @@ fn local_status(n: &Node, busy: bool, last: Option<(u64, u64)>, failures: u64) -
     use rtsk_core::id::hex;
     let mut v = n.status(now());
     v["id"] = hex(&n.db.own).into();
-    v["summary"] = hex(&n.digest()).into();
-    v["marks"] = Value::Object(
-        n.db.marks
-            .iter()
-            .map(|(id, w)| (hex(id), Value::from(*w)))
-            .collect(),
-    );
+    // The root of the hash tree: equal on nodes whose trees are equal.
+    v["summary"] = hex(&n.tree_root()).into();
+    v["synced"] = n.synced().into();
     v["resources"] = json!({"udp_queued":INPUT_QUEUE.saturating_sub(n.input_free),
         "outgoing":n.queue_len(),"assembly_bytes":n.assembly_bytes()});
     if let Ok(proc) = fs::read_to_string("/proc/self/status") {
@@ -853,6 +851,9 @@ async fn main_loop(c: Config) -> Result<()> {
         match event {
             Event::Tick => {
                 m.diag(&mut n.diag);
+                if let Some(filters) = m.filters() {
+                    n.subscriptions(now(), filters)
+                }
                 let dropped = inbox.dropped.load(std::sync::atomic::Ordering::Relaxed);
                 if dropped > 0 {
                     n.diag.insert("drop.input".into(), dropped);

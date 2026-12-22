@@ -29,8 +29,8 @@ pub(super) struct Transport {
     pub(super) links: BTreeMap<Id, Link>,
     /// Initiator nonces taken in this run.
     pub(super) nonces: u64,
-    /// The first-contact nonce of the current SUM round and the members
-    /// whose RESP to it was taken.
+    /// The first-contact nonce of the current round and the members whose
+    /// RESP to it was taken.
     pub(super) first: Option<(Nonce, BTreeSet<Id>)>,
     /// The source of the RESP or CONF that made each member's current
     /// session, or of its later datagram that raised the highest counter.
@@ -188,8 +188,15 @@ impl Node {
     }
     /// Send `m` to `peer` in a confirmed session. Without one it waits for
     /// the handshake, which this opens if none runs: the peer queue goes
-    /// out and a SUM is sent once the session is confirmed.
+    /// out once the session is confirmed.
     pub(super) fn send(&mut self, to: SocketAddr, peer: Id, m: Msg) {
+        #[cfg(feature = "adversary")]
+        if let Some(t) = self.taps.as_mut() {
+            return t.held.push((to, peer, m));
+        }
+        self.transmit(to, peer, m)
+    }
+    pub(super) fn transmit(&mut self, to: SocketAddr, peer: Id, m: Msg) {
         let own = self.db.own;
         let Some(s) = self.net.links.get_mut(&peer).and_then(Link::ready) else {
             self.connect(peer);
@@ -256,17 +263,19 @@ impl Node {
                 let p = self.net.peers.entry(a).or_default();
                 if !p.down {
                     p.lose();
-                    if let Some(to) = self.addr(a) {
-                        self.down(a, to)
-                    }
+                    self.down(a, self.addr(a))
                 }
             }
         }
     }
-    /// The member `a` went down at `to`: its repair state goes.
-    fn down(&mut self, a: Id, to: SocketAddr) {
-        self.net.bad.insert((a, to), self.now + ADDR_RETRY);
-        self.repair.down(a);
+    /// The member `a` went down at `to`: the syncs with it fail and its
+    /// down catch-up starts.
+    fn down(&mut self, a: Id, to: Option<SocketAddr>) {
+        if let Some(to) = to {
+            self.net.bad.insert((a, to), self.now + ADDR_RETRY);
+        }
+        self.sync_lost(a, true);
+        self.push_down(a);
         self.log("down", json!({"peer":hex(&a)}))
     }
     pub(super) fn peers(&self) -> Vec<Id> {
@@ -293,10 +302,10 @@ impl Node {
             }
             return;
         }
-        let ack = p.ack(self.now, self.input_free.min(INPUT_QUEUE) as u16);
+        let ack = p.ack(self.now, self.input_free.min(INPUT_QUEUE) as u16, false);
         let list = p.poll(self.now, mtu);
         if p.down {
-            self.down(a, to);
+            self.down(a, Some(to));
             self.connect(a)
         }
         if let Some(m) = ack {
@@ -308,16 +317,6 @@ impl Node {
                 self.log("retx", json!({"peer":hex(&a),"msg_id":m.number()}))
             }
             self.send(to, a, m)
-        }
-    }
-    pub(super) fn broadcast(&mut self, r: &Record) {
-        for a in self.peers() {
-            if self.addr(a).is_some() {
-                let p = self.net.peers.entry(a).or_default();
-                p.prune(&self.db);
-                p.enqueue(r.clone(), 0);
-                self.flush(a)
-            }
         }
     }
     /// First contact, while the node has no confirmed session with any
@@ -456,8 +455,9 @@ impl Node {
     }
     /// Make the session of `init` and `resp` with `a` current: as
     /// initiator unconfirmed, as responder confirmed, with the own series
-    /// ended and the switch count raised. The delivery and repair state of
-    /// the previous session goes; pushes not acknowledged are queued again.
+    /// ended and the switch count raised. The delivery and sync state of
+    /// the previous session goes; pushes not acknowledged are queued again,
+    /// after a down state with the down catch-up.
     fn switch(
         &mut self,
         a: Id,
@@ -474,15 +474,18 @@ impl Node {
             link.series = None;
         }
         let p = self.net.peers.entry(a).or_default();
-        if p.down {
-            self.repair.up(a);
+        let up = p.down;
+        if up {
             self.log("up", json!({"peer":hex(&a)}));
         }
-        let p = self.net.peers.get_mut(&a).unwrap();
+        let p = self.net.peers.entry(a).or_default();
         p.renew();
         p.prune(&self.db);
+        if up {
+            self.push_up(a)
+        }
         self.net.assemblies.clear(a);
-        self.repair.session(a);
+        self.sync_lost(a, false);
         self.learn(a, from);
         self.log(
             "session",
@@ -490,7 +493,8 @@ impl Node {
         );
     }
     /// The initiator's session with `a` is confirmed: the series ends, the
-    /// switch count rises and what waited for it goes out, with a SUM. A
+    /// switch count rises and what waited for it goes out, a sync waiting
+    /// for it included. A
     /// late CONF of a crossing handshake the member started then names a
     /// responder nonce of an earlier count: it cannot switch this node to
     /// a session the member has already left.
@@ -499,6 +503,14 @@ impl Node {
             l.series = None;
             l.switched += 1;
         }
-        self.sum(a)
+        self.sync_ready(a)
+    }
+    /// An ACK to `a` at once, with the ranges due if any.
+    pub(super) fn ack_now(&mut self, a: Id) {
+        let credit = self.input_free.min(INPUT_QUEUE) as u16;
+        let Some(to) = self.addr(a) else { return };
+        if let Some(m) = (self.net.peers.entry(a).or_default()).ack(self.now, credit, true) {
+            self.send(to, a, m)
+        }
     }
 }

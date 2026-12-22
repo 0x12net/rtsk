@@ -76,6 +76,7 @@ pub(crate) mod tests {
         let m = Manifest {
             v: 1,
             network: "trust".into(),
+            sync: None,
             serial,
             root_keys: roots
                 .iter()

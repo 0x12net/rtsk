@@ -5,6 +5,11 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[features]
+# The simulator's malicious member: taps on a core's messages
+# (`node::adversary`). Never in the product.
+adversary = []
+
 [dependencies]
 
 blake3.workspace = true

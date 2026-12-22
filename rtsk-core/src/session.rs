@@ -45,8 +45,6 @@ pub struct Session {
     /// For the initiator: an authenticated datagram of the member arrived
     /// in it. The responder is confirmed when it switches.
     pub confirmed: bool,
-    /// The last own want ID.
-    wants: u32,
 }
 impl Session {
     /// The session of `init` and `resp` with keys `(send, recv)`.
@@ -58,18 +56,12 @@ impl Session {
             counter: 0,
             window: Window::default(),
             confirmed,
-            wants: 0,
         }
     }
     /// The datagram `m` from `own` with the next counter.
     pub fn seal(&mut self, own: Id, m: &Msg) -> Vec<u8> {
         self.counter += 1;
         m.encode(own, self.tag, self.counter, &self.send)
-    }
-    /// The next own want ID, from one.
-    pub fn want_id(&mut self) -> u32 {
-        self.wants = self.wants.wrapping_add(1).max(1);
-        self.wants
     }
 }
 /// A handshake this node runs as initiator.

@@ -11,14 +11,17 @@ impl Node {
     pub fn excluded(&self) -> bool {
         !self.db.members.contains_key(&self.db.own)
     }
-    /// A manifest the host gives.
+    /// A manifest the host gives: once installed it goes to every member.
+    /// A manifest from the network is never forwarded; sync hands it on.
     pub fn load(&mut self, now: super::Now, bytes: &[u8]) -> Check<()> {
         self.at(now);
         Record::parse(bytes)
-            .and_then(|r| self.install(r))
+            .and_then(|r| self.install(r, true))
             .inspect_err(|e| self.drop_event(*e))
     }
-    pub(super) fn install(&mut self, r: Record) -> Check<()> {
+    /// Install manifest `r`; one the host loaded (`load`) is pushed to
+    /// every member of it, one received is never forwarded.
+    pub(super) fn install(&mut self, r: Record, loaded: bool) -> Check<()> {
         let before: BTreeSet<Id> = self.db.members.keys().copied().collect();
         self.db.install(r.clone())?;
         self.out.push(Command::SaveManifest(r.raw.clone()));
@@ -35,25 +38,20 @@ impl Node {
         // A removed member gets nothing more: its keys, session, peer state
         // and routes go at once, and its datagrams drop as `member`.
         self.rekey();
-        for a in before {
+        for &a in &before {
             if !self.db.members.contains_key(&a) {
                 self.net.remove(a);
             }
         }
         (self.net.learned).retain(|id, _| self.db.members.contains_key(id));
-        self.repair.clear();
+        self.push.retain(&self.db.members);
+        self.push_added(&before);
         self.routes();
-        self.broadcast(&r);
+        self.sync_manifest();
+        if loaded {
+            self.push_manifest(&r)
+        }
         self.announce();
-        self.summaries();
         Ok(())
-    }
-    /// Whether `a` is the ID of a root key of the installed manifest.
-    pub(super) fn root(&self, a: Id) -> bool {
-        self.db
-            .manifest
-            .root_keys
-            .iter()
-            .any(|k| unhex(k).is_ok_and(|b| id(&b) == a))
     }
 }

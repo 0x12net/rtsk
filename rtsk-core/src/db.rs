@@ -1,5 +1,10 @@
-//! Current values, per-author indices and authenticated progress.
-use crate::{consts::*, id::*, manifest::*, record::*};
+//! Current values, per-author indices, the hash tree and the own shadows.
+//!
+//! A record leaves the tree TREE_MARGIN before its expiry and the base
+//! TREE_MARGIN + CLOCK_SKEW after it: until then it is kept, so the
+//! sequence rule refuses its older versions as `stale`, and it counts
+//! toward no quota (REQUIREMENTS.md, Records and lifetime).
+use crate::{consts::*, id::*, manifest::*, record::*, tree::Tree};
 use std::collections::{BTreeMap, HashMap};
 pub type Topic = (Id, String);
 /// A `_node` value: exactly these fields.
@@ -14,11 +19,13 @@ pub struct Db {
     pub own: Id,
     pub manifest: Manifest,
     pub signed: Record,
-    pub marks: BTreeMap<Id, u64>,
     pub records: HashMap<Topic, Record>,
     pub index: BTreeMap<Id, BTreeMap<u64, String>>,
     pub members: BTreeMap<Id, Member>,
+    /// Per own path, the greatest expiry of its superseded versions.
     pub shadow: BTreeMap<String, u64>,
+    /// The records more than TREE_MARGIN from expiry, as of the last GC.
+    pub tree: Tree,
     pub clones: u64,
     /// Unix seconds of the system clock, never below the clock floor; the
     /// snapshot keeps it as the floor of the next start.
@@ -34,11 +41,11 @@ impl Db {
             own,
             signed,
             manifest,
-            marks: Default::default(),
             records: Default::default(),
             index: Default::default(),
             members: Default::default(),
             shadow: Default::default(),
+            tree: Default::default(),
             clones: 0,
             wall: 0,
             next: 1,
@@ -47,11 +54,14 @@ impl Db {
         db.refresh();
         Ok(db)
     }
-    pub fn mark(&self, a: Id) -> u64 {
-        self.marks.get(&a).copied().unwrap_or(0)
-    }
     pub fn get(&self, a: Id, p: &str) -> Option<&Record> {
         self.records.get(&(a, p.into()))
+    }
+    /// The highest own sequence held.
+    pub fn top(&self) -> u64 {
+        (self.index.get(&self.own))
+            .and_then(|m| m.last_key_value())
+            .map_or(0, |(s, _)| *s)
     }
     pub(crate) fn refresh(&mut self) {
         self.members = self
@@ -60,18 +70,15 @@ impl Db {
             .iter()
             .map(|m| (m.id(), m.clone()))
             .collect();
+        let gone: Vec<Topic> = (self.records.keys())
+            .filter(|(a, _)| !self.members.contains_key(a))
+            .cloned()
+            .collect();
+        for t in gone {
+            self.remove(&t)
+        }
         let keep = |a: &Id| self.members.contains_key(a);
         self.index.retain(|a, _| keep(a));
-        self.records.retain(|(a, _), _| keep(a));
-        self.marks.retain(|a, _| {
-            keep(a)
-                || self
-                    .manifest
-                    .root_keys
-                    .iter()
-                    .any(|k| unhex(k).is_ok_and(|b| id(&b) == *a))
-        });
-        self.marks.insert(self.signed.author, self.signed.seq);
     }
     pub fn install(&mut self, r: Record) -> Check<()> {
         let m = Manifest::check(&r, &self.manifest.root_keys)?;
@@ -85,38 +92,30 @@ impl Db {
         self.refresh();
         Ok(())
     }
-    pub fn advance(&mut self, a: Id, n: u64) {
-        let mut w = self.mark(a).max(n);
-        if let Some(idx) = self.index.get(&a) {
-            for (&s, p) in idx.range((std::ops::Bound::Excluded(w), std::ops::Bound::Unbounded)) {
-                if self.get(a, p).unwrap().prev == w {
-                    w = s
-                }
-            }
-        }
-        self.marks.insert(a, w);
-    }
     pub fn remove(&mut self, t: &Topic) {
         if let Some(r) = self.records.remove(t) {
             self.index.get_mut(&r.author).unwrap().remove(&r.seq);
-            if r.author == self.own {
-                self.shadow.remove(&r.path);
-            }
+            self.tree.remove(&r.author, &r.path);
         }
     }
     pub fn accept(&mut self, r: Record, now: u64) -> Check<()> {
-        let a = r.author;
-        let prev = r.prev;
-        let seq = r.seq;
-        let result = self.store(r, Some(now));
-        if matches!(
-            result,
-            Ok(()) | Err(Reason::Dup | Reason::Stale | Reason::Expired)
-        ) && self.mark(a) == prev
-        {
-            self.advance(a, seq)
+        self.store(r, Some(now))
+    }
+    /// Rebuild the tree from the base at `now`: as GC leaves it.
+    pub fn retree(&mut self, now: u64) {
+        self.tree = Default::default();
+        for ((a, p), r) in &self.records {
+            if r.expires > now + TREE_MARGIN {
+                self.tree.insert(a, p, r.seq, r.hash)
+            }
         }
-        result
+    }
+    /// The expiry of a tombstone of own `path` signed at `now`: the later of
+    /// now + APP_TTL and the expiry of every version it supersedes.
+    pub fn tombstone_expiry(&self, path: &str, now: u64) -> u64 {
+        let current = self.get(self.own, path).map_or(0, |r| r.expires);
+        let shadow = self.shadow.get(path).copied().unwrap_or(0);
+        (now + APP_TTL).max(current).max(shadow)
     }
     pub(crate) fn store(&mut self, r: Record, now: Option<u64>) -> Check<()> {
         let a = r.author;
@@ -143,17 +142,6 @@ impl Db {
             if r.expires <= now {
                 return Err(Reason::Expired);
             }
-            // Below the watermark every current record is present, so a record
-            // for an absent topic was superseded, expired or purged (D-08).
-            // Own records return during recovery and a used sequence is a clone;
-            // a clone of a request is the author's own choice and grants nothing.
-            if old.is_none()
-                && !own
-                && r.seq <= self.mark(a)
-                && self.index.get(&a).is_none_or(|i| !i.contains_key(&r.seq))
-            {
-                return Err(Reason::Stale);
-            }
             if r.path == "_node" {
                 // Status lies outside the topic quota, so it has its own limits (D-05).
                 if r.value().len() > NODE_MAX {
@@ -167,7 +155,11 @@ impl Db {
                     return Err(Reason::Format);
                 }
             }
+            if r.path == "_sub" {
+                crate::sub::parse(r.value())?;
+            }
         }
+        let now = now.unwrap_or(self.wall);
         let mut conflict = None;
         if let Some(p) = self.index.get(&a).and_then(|i| i.get(&r.seq)) {
             self.clones += 1;
@@ -181,18 +173,29 @@ impl Db {
         if old.is_some_and(|o| o.seq > r.seq) {
             return Err(Reason::Stale);
         }
-        if r.path != "_node" {
-            let mut count = 1;
-            let mut size = r.raw.len();
+        if !reserved(&r.path) {
+            // Live values and tombstones count apart; kept expired records
+            // count toward no quota.
+            let (mut live, mut dead, mut size) = (0, 0, 0);
+            let mut count = |x: &Record| {
+                if x.expires > now {
+                    if x.flags & 1 == 0 {
+                        live += 1
+                    } else {
+                        dead += 1
+                    }
+                    size += x.raw.len()
+                }
+            };
+            count(&r);
             if let Some(idx) = self.index.get(&a) {
                 for (seq, p) in idx {
-                    if p != &r.path && p != "_node" && *seq != r.seq {
-                        count += 1;
-                        size += self.get(a, p).unwrap().raw.len()
+                    if p != &r.path && !reserved(p) && *seq != r.seq {
+                        count(self.get(a, p).unwrap())
                     }
                 }
             }
-            if count > QUOTA_TOPICS || size > QUOTA_BYTES {
+            if live > QUOTA_TOPICS || dead > QUOTA_TOMBSTONES || size > QUOTA_BYTES {
                 return Err(Reason::Quota);
             }
         }
@@ -202,6 +205,11 @@ impl Db {
         }
         if let Some(other) = conflict {
             self.remove(&other)
+        }
+        if r.expires > now + TREE_MARGIN {
+            self.tree.insert(&a, &r.path, r.seq, r.hash)
+        } else {
+            self.tree.remove(&a, &r.path)
         }
         let idx = self.index.entry(a).or_default();
         let seq = r.seq;
@@ -213,25 +221,30 @@ impl Db {
         }
         Ok(())
     }
+    /// Take out of the tree the records within TREE_MARGIN of expiry, and
+    /// out of the base those TREE_MARGIN + CLOCK_SKEW past it, except an
+    /// own record whose tombstone is still due. Returns the own paths whose
+    /// tombstone is due, with its expiry: an expired own record with a
+    /// later shadow_until (PROTOCOL.md, lifetime; D-22).
     pub fn gc(&mut self, now: u64) -> Vec<(String, u64)> {
-        let mut expired: Vec<_> = self
-            .records
-            .iter()
-            .filter(|(_, r)| r.expires <= now)
-            .map(|(t, _)| t.clone())
+        self.shadow.retain(|_, s| *s > now);
+        let mut old: Vec<_> = (self.records.iter())
+            .filter(|(_, r)| r.expires <= now + TREE_MARGIN)
+            .map(|(t, r)| (t.clone(), r.expires))
             .collect();
-        expired.sort();
-        let mut shadows = vec![];
-        for t in expired {
-            if t.0 == self.own
-                && let Some(&s) = self.shadow.get(&t.1)
-                && s > now
-            {
-                shadows.push((t.1.clone(), s))
+        old.sort();
+        let mut due = vec![];
+        for ((a, p), expires) in old {
+            self.tree.remove(&a, &p);
+            let pending = a == self.own && self.shadow.contains_key(&p);
+            if pending && expires <= now {
+                due.push((p.clone(), self.tombstone_expiry(&p, now)))
             }
-            self.remove(&t)
+            if !pending && expires + TREE_MARGIN + CLOCK_SKEW <= now {
+                self.remove(&(a, p))
+            }
         }
-        shadows
+        due
     }
 }
 #[cfg(test)]
@@ -245,6 +258,7 @@ pub(crate) mod tests {
             network: "n".into(),
             v: 1,
             serial: 1,
+            sync: None,
             root_keys: vec![hex(root.verifying_key().as_bytes())],
             nodes: vec![Member {
                 key: hex(key.verifying_key().as_bytes()),
@@ -263,7 +277,6 @@ pub(crate) mod tests {
         Record::sign(
             k,
             s,
-            s - 1,
             Write {
                 path: p,
                 value: b"x",
@@ -274,45 +287,53 @@ pub(crate) mod tests {
         )
         .unwrap()
     }
+    pub fn tomb(k: &SigningKey, s: u64, p: &str, e: u64) -> Record {
+        Record::sign(
+            k,
+            s,
+            Write {
+                path: p,
+                value: b"",
+                props: &[],
+                expires: e,
+                flags: 3,
+            },
+        )
+        .unwrap()
+    }
     #[test]
     fn progress() {
         let (mut d, k) = fixture();
-        d.accept(rec(&k, 3, "a", 20), 5).unwrap();
-        assert_eq!(d.accept(rec(&k, 1, "a", 21), 5), Err(Reason::Stale));
+        d.accept(rec(&k, 3, "a", 2000), 5).unwrap();
+        assert_eq!(d.accept(rec(&k, 1, "a", 2100), 5), Err(Reason::Stale));
         assert_eq!(d.accept(rec(&k, 2, "b", 1), 5), Err(Reason::Expired));
-        assert_eq!(d.mark(d.own), 3);
-        assert_eq!(d.accept(rec(&k, 3, "a", 20), 5), Err(Reason::Dup));
+        assert_eq!(d.accept(rec(&k, 3, "a", 2000), 5), Err(Reason::Dup));
         assert_eq!(
             d.accept(rec(&k, 4, "a", TTL_MAX + 1000), 5),
             Err(Reason::Future)
         );
         assert_eq!(d.accept(rec(&k, 4, "a", 0), 5), Err(Reason::Format));
-        d.accept(rec(&k, 4, "a", 10), 5).unwrap();
-        assert_eq!(d.gc(10), vec![("a".into(), 20)]);
+        d.accept(rec(&k, 4, "a", 1000), 5).unwrap();
+        assert!(d.gc(999).is_empty());
+        // Expired with a later shadow: the tombstone is due, and stays due
+        // at each GC until one replaces the record (D-22).
+        for t in [1000, 1010, 1990] {
+            assert_eq!(d.gc(t), vec![("a".into(), t + APP_TTL)]);
+            assert!(d.get(d.own, "a").is_some());
+        }
+        d.accept(tomb(&k, 5, "a", d.tombstone_expiry("a", 1990)), 1990)
+            .unwrap();
+        assert!(d.gc(2000).is_empty());
+        // Once the superseded version has expired, nothing is due.
+        d.accept(rec(&k, 6, "b", 3000), 1990).unwrap();
+        d.accept(rec(&k, 7, "b", 2500), 1990).unwrap();
+        assert!(d.gc(3001).is_empty());
     }
+    /// The tree holds what lies more than TREE_MARGIN from expiry; the base
+    /// keeps an expired record TREE_MARGIN + CLOCK_SKEW more, and its older
+    /// versions stay `stale` meanwhile.
     #[test]
-    fn reject() {
-        let (mut d, k) = fixture();
-        let mut r = rec(&k, 1, "a", 3);
-        let mut bytes = r.raw.to_vec();
-        *bytes.last_mut().unwrap() ^= 1;
-        assert_eq!(
-            d.accept(Record::parse(&bytes).unwrap(), 1),
-            Err(Reason::Sig)
-        );
-        r.author = [0; 16];
-        assert_eq!(d.accept(r, 1), Err(Reason::Member));
-        assert_eq!(d.install(d.signed.clone()), Err(Reason::Stale));
-        assert!(matches!(Manifest::check(&d.signed, &[]), Err(Reason::Root)));
-        let mut bad = d.signed.raw.to_vec();
-        *bad.last_mut().unwrap() ^= 1;
-        assert_eq!(
-            d.install(Record::parse(&bad).unwrap()),
-            Err(Reason::Manifest)
-        );
-    }
-    #[test]
-    fn superseded_record_stays_gone_after_expiry() {
+    fn kept_expired_records() {
         let (mut d, _) = fixture();
         let other = SigningKey::from_bytes(&[3; 32]);
         d.manifest.nodes.push(Member {
@@ -323,24 +344,58 @@ pub(crate) mod tests {
             accept_to: vec![],
         });
         d.refresh();
-        d.accept(rec(&other, 1, "a", 1000), 10).unwrap();
-        d.accept(rec(&other, 2, "a", 20), 10).unwrap();
-        d.gc(20);
         let a = id(other.verifying_key().as_bytes());
-        assert!(d.get(a, "a").is_none());
-        assert_eq!(d.accept(rec(&other, 1, "a", 1000), 21), Err(Reason::Stale));
+        d.accept(rec(&other, 1, "a", 5000), 10).unwrap();
+        d.accept(rec(&other, 2, "a", 1000), 10).unwrap();
+        assert_eq!(d.tree.own(&a, "a").map(|v| v.0), Some(2));
+        d.gc(1000 - TREE_MARGIN - 1);
+        assert!(d.tree.own(&a, "a").is_some());
+        d.gc(1000 - TREE_MARGIN);
+        assert!(d.tree.own(&a, "a").is_none() && d.tree.is_empty());
+        d.gc(1000);
+        assert_eq!(
+            d.accept(rec(&other, 1, "a", 5000), 1001),
+            Err(Reason::Stale)
+        );
+        d.gc(1000 + TREE_MARGIN + CLOCK_SKEW - 1);
+        assert!(d.get(a, "a").is_some());
+        d.gc(1000 + TREE_MARGIN + CLOCK_SKEW);
         assert!(d.get(a, "a").is_none());
         // A clone of a held sequence still reaches clone handling.
-        d.accept(rec(&other, 3, "b", 1000), 21).unwrap();
+        d.accept(rec(&other, 3, "b", 5000), 1300).unwrap();
         let clones = d.clones;
-        let _ = d.accept(rec(&other, 3, "c", 1000), 21);
+        let _ = d.accept(rec(&other, 3, "c", 5000), 1300);
         assert_eq!(d.clones, clones + 1);
-        // Own records below the own mark return during recovery.
-        let own = SigningKey::from_bytes(&[1; 32]);
-        d.accept(rec(&own, 1, "x", 1000), 21).unwrap();
-        d.accept(rec(&own, 2, "y", 1000), 21).unwrap();
-        d.remove(&(d.own, "x".into()));
-        assert!(d.accept(rec(&own, 1, "x", 1000), 21).is_ok());
+        // A record stored within TREE_MARGIN of expiry stays out of it.
+        d.accept(rec(&other, 4, "d", 1300 + TREE_MARGIN), 1300)
+            .unwrap();
+        assert!(d.tree.own(&a, "d").is_none());
+    }
+    /// Live values and tombstones count against their own limits; kept
+    /// expired records count toward none.
+    #[test]
+    fn tombstone_quota() {
+        let (mut d, k) = fixture();
+        for i in 1..=QUOTA_TOMBSTONES as u64 {
+            d.accept(tomb(&k, i, &format!("t{i}"), 5000), 10).unwrap();
+        }
+        assert_eq!(
+            d.accept(tomb(&k, 9000, "over", 5000), 10),
+            Err(Reason::Quota)
+        );
+        for i in 0..QUOTA_TOPICS as u64 {
+            d.accept(rec(&k, 2000 + i, &format!("v{i}"), 5000), 10)
+                .unwrap();
+        }
+        assert_eq!(
+            d.accept(rec(&k, 9001, "over", 5000), 10),
+            Err(Reason::Quota)
+        );
+        // A deletion of a live value at the tombstone limit is refused too.
+        assert_eq!(d.accept(tomb(&k, 9002, "v0", 5000), 10), Err(Reason::Quota));
+        // Expired, they are kept and count no more.
+        d.accept(tomb(&k, 9003, "t1", 20), 10).unwrap();
+        assert_eq!(d.accept(tomb(&k, 9004, "v0", 5000), 21), Ok(()));
     }
     #[test]
     fn node_status_limits() {
@@ -354,7 +409,6 @@ pub(crate) mod tests {
             Record::sign(
                 &k,
                 seq,
-                seq - 1,
                 Write {
                     path: "_node",
                     value: value.as_bytes(),

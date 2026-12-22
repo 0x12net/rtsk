@@ -3,8 +3,8 @@
 //! step of the system clock moves no timer (D-19).
 //!
 //! This module keeps own writes, received records, the own status and the
-//! timers; `transport`, `repair` and `membership` hold the rest, each with
-//! its own state.
+//! timers; `transport`, `sync`, `membership`, `subs` and `push` hold the
+//! rest, each with its own state.
 use crate::{consts::*, db::Db, id::*, manifest::accepts, record::*, wire::*};
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
@@ -46,10 +46,13 @@ pub enum Command {
     Deliver(Record),
     Log(Value),
 }
+#[cfg(feature = "adversary")]
+mod adversary;
 mod membership;
-mod repair;
+mod push;
+mod subs;
+mod sync;
 mod transport;
-use repair::Repair;
 use transport::Transport;
 pub struct Node {
     pub input_free: usize,
@@ -59,8 +62,19 @@ pub struct Node {
     cfg: Config,
     /// Sessions, routes and per-member delivery.
     net: Transport,
-    /// SUM, SUMFULL, WANT and DONE, and the startup window.
-    repair: Repair,
+    /// Sync in both roles, partner and times, refusal memory.
+    sync: sync::Sync,
+    /// The own `_sub` and the members' filters.
+    subs: subs::Subs,
+    /// Down and interest catch-ups.
+    push: push::Push,
+    /// Tests written for push to every member: each member counts as
+    /// subscribed to everything. Push tests turn it off.
+    #[cfg(test)]
+    everyone: bool,
+    /// The simulator's taps on this core's messages.
+    #[cfg(feature = "adversary")]
+    taps: Option<adversary::Taps>,
     /// Monotonic milliseconds of the start and of the current event.
     start: u64,
     now: u64,
@@ -70,15 +84,15 @@ pub struct Node {
     /// that failed.
     status_due: bool,
     gc_due: u64,
-    /// SUM round jitter and the choice among failed addresses.
+    /// The choice among failed addresses.
     jitter: u32,
     announced: bool,
     reserving: bool,
     /// Unix seconds of the clock floor: while the system clock is below it
     /// the node signs nothing and runs no GC.
     floor: u64,
-    /// Started without a seq file: own writes wait for the startup window
-    /// and then continue SEQ_GAP above the highest own sequence seen.
+    /// Started without a seq file: own writes wait for the first complete
+    /// sync and then continue SEQ_GAP above the highest own sequence seen.
     lost: bool,
 }
 impl Node {
@@ -123,9 +137,10 @@ impl Node {
         db.initialize_seq(bound);
         let floor = cfg.floor.max(db.wall);
         db.wall = now.unix.max(floor);
+        db.retree(db.wall);
         let mut n = Self {
             input_free: INPUT_QUEUE,
-            repair: Repair::new(db.mark(own), now.mono),
+            sync: sync::Sync::new(&cfg.seed, now.mono),
             db,
             jitter: u32::from_be_bytes(cfg.seed[..4].try_into().unwrap()),
             cfg,
@@ -135,6 +150,12 @@ impl Node {
             status_due: true,
             gc_due: now.mono + GC_PERIOD,
             net: Default::default(),
+            subs: Default::default(),
+            push: Default::default(),
+            #[cfg(test)]
+            everyone: true,
+            #[cfg(feature = "adversary")]
+            taps: None,
             out: vec![],
             diag: Default::default(),
             announced: false,
@@ -145,9 +166,13 @@ impl Node {
         if damaged {
             n.log("snapshot", json!({"level":"error","reason":"corrupt"}))
         }
+        n.push.start = n.own_high();
+        n.sub_restored();
         n.rekey();
         n.routes();
         n.reserve()?;
+        // The first round: a series with the ring partner, first contact.
+        n.sync_tick();
         Ok(n)
     }
     fn reserve(&mut self) -> Check<()> {
@@ -178,7 +203,6 @@ impl Node {
             if !self.announced {
                 self.announced = true;
                 self.announce();
-                self.summaries()
             }
         }
     }
@@ -279,29 +303,8 @@ impl Node {
             self.reserve()?;
             return Err(Reason::Quota);
         }
-        let a = self.db.own;
-        // Until the startup window closes a restored snapshot may lack own
-        // records that some peers also lack. Chaining to the old mark would
-        // carry those peers over the gap (D-12), so link only to seq - 1.
-        let prev = if self.repair.settled {
-            self.db
-                .index
-                .get(&a)
-                .and_then(|m| m.last_key_value())
-                .map_or(0, |(s, _)| *s)
-                .max(self.db.mark(a))
-        } else {
-            self.db.next.saturating_sub(1)
-        };
-        let r = Record::sign(&self.cfg.key, self.db.next, prev, w)?;
-        let old_mark = self.db.mark(a);
+        let r = Record::sign(&self.cfg.key, self.db.next, w)?;
         self.db.accept(r.clone(), self.unix)?;
-        if self.db.mark(a) != old_mark {
-            self.log(
-                "w",
-                json!({"author":hex(&a),"from":old_mark,"to":self.db.mark(a)}),
-            )
-        }
         self.db.next += 1;
         if self.db.next >= self.db.bound.saturating_sub(32) {
             self.reserve()?
@@ -345,11 +348,15 @@ impl Node {
         } else {
             ttl.map_or(APP_TTL, u64::from).min(TTL_MAX)
         };
-        // Never pass an already expired local write to the receive path.
-        // That path advances the watermark even for expired signed records.
         if ttl == 0 {
             return Err(Reason::Expired);
         }
+        // A deletion outlives every version it supersedes (D-20).
+        let expires = if delete {
+            self.db.tombstone_expiry(&path, now.unix)
+        } else {
+            now.unix + ttl
+        };
         let result = self.write(Write {
             path: &path,
             value,
@@ -361,7 +368,7 @@ impl Node {
             } else {
                 0
             },
-            expires: now.unix + ttl,
+            expires,
         });
         if let Err(e) = result {
             self.drop_event(e)
@@ -383,28 +390,26 @@ impl Node {
                 }
             }
         }
+        if r.path == "_sub" {
+            self.sub_stored(r)
+        }
         self.out.push(Command::Deliver(r.clone()));
     }
-    fn ingest(&mut self, peer: Id, w: u32, bytes: &[u8]) -> Check<()> {
+    fn ingest(&mut self, bytes: &[u8]) -> Check<()> {
         let r = Record::parse(bytes)?;
-        if w != 0 {
-            (self.repair).record(peer, w, r.author, r.seq, self.now)?;
-        }
         if r.path == "_manifest" {
-            return self.install(r);
+            return self.install(r, false);
         }
         let a = r.author;
-        let before = self.db.mark(a);
         let clones = self.db.clones;
         let result = self.db.accept(r.clone(), self.unix);
-        // Only signed records raise the bound for DONE.
+        if let Err(e) = result {
+            self.refuse(&r, e)
+        }
         let signed = matches!(
             result,
             Ok(()) | Err(Reason::Expired | Reason::Stale | Reason::Dup)
         );
-        if signed {
-            self.repair.signed(peer, w, r.seq)
-        }
         let ahead = a == self.db.own && r.seq >= self.db.next && signed;
         // Without a seq file the own records peers return are the way to
         // the next sequence, not clones.
@@ -421,32 +426,18 @@ impl Node {
                 self.reserve()?
             }
         }
-        if self.db.mark(a) != before {
-            self.log(
-                "w",
-                json!({"author":hex(&a),"from":before,"to":self.db.mark(a)}),
-            )
-        }
         if result.is_ok() {
             self.stored(&r)
         }
         result
     }
     fn data(&mut self, a: Id, m: &Msg) -> Check<()> {
-        let (w, list) = match m {
-            Msg::Rec(_, w, l) => (*w, l.clone()),
-            Msg::Frag(_, w, h, ..) => {
-                if *w != 0 {
-                    self.repair.fragment(a, *w, *h, self.now)?;
-                }
-                let Some(b) = (self.net.assemblies.push(a, self.now, m))
-                    .inspect_err(|_| self.repair.end(a, *w))?
-                else {
-                    return Ok(());
-                };
-                self.repair.assembled(a, *w, *h);
-                (*w, vec![b])
-            }
+        let list = match m {
+            Msg::Rec(_, l) => l.clone(),
+            Msg::Frag(..) => match self.net.assemblies.push(a, self.now, m)? {
+                Some(b) => vec![b],
+                None => return Ok(()),
+            },
             _ => return Err(Reason::Format),
         };
         for b in list {
@@ -454,13 +445,8 @@ impl Node {
             if self.excluded() {
                 break;
             }
-            if let Err(e) = self.ingest(a, w, &b) {
+            if let Err(e) = self.ingest(&b) {
                 self.drop_event(e);
-                // Only the stream's own peer can end it with a bad record:
-                // streams are per peer.
-                if !matches!(e, Reason::Expired | Reason::Stale | Reason::Dup) {
-                    self.repair.end(a, w);
-                }
             }
         }
         Ok(())
@@ -476,38 +462,52 @@ impl Node {
         if self.cfg.debug {
             self.log("recv", json!({"peer":hex(&a),"msg_id":m.number()}));
         }
+        #[cfg(feature = "adversary")]
+        if let (Some(t), Msg::Sync(..)) = (self.taps.as_mut(), &m) {
+            t.heard.push((a, m.clone()))
+        }
         let p = self.net.peers.entry(a).or_default();
-        let up = p.down;
-        p.down = false;
         let fresh = match m.number() {
             Some(n) => p.receive(n, self.now)?,
             None => true,
         };
+        // A fresh numbered datagram shows the partner at work: a WANT
+        // answered by a long stream of records restarts its wait.
+        // Contact is restored by a packet the window takes. The down
+        // catch-up is queued before the packet is handled: the pushes it
+        // still holds in flight are not queued again, also if the packet
+        // acknowledges them.
+        let up = std::mem::replace(&mut p.down, false);
         if up {
-            self.repair.up(a);
             self.log("up", json!({"peer":hex(&a)}));
-            self.sum(a)
+            self.push_up(a);
+        }
+        let mut result = Ok(());
+        // A fresh numbered datagram shows the partner at work: a WANT
+        // answered by a long stream of records restarts its wait.
+        if fresh && m.number().is_some() {
+            self.sync_heard(a);
         }
         if fresh {
-            match m {
-                Msg::Rec(..) | Msg::Frag(..) => self.data(a, &m)?,
+            result = match m {
+                Msg::Rec(..) | Msg::Frag(..) => self.data(a, &m),
                 Msg::Ack(ids, c) => {
-                    (self.net.peers.get_mut(&a).unwrap()).acknowledged(self.now, &ids, c)
+                    (self.net.peers.get_mut(&a).unwrap()).acknowledged(self.now, &ids, c);
+                    self.sync_acked(a);
+                    Ok(())
                 }
-                // Every copy of CONF the window takes gets a SUM, so a
-                // lost SUM costs the initiator one retry.
-                Msg::Conf(..) => self.sum(a),
-                Msg::Init(_) | Msg::Resp(..) => {}
-                Msg::Sum(_) | Msg::Full(..) | Msg::Want(..) | Msg::Done(..) => {
-                    if let Err(e) = self.repair_msg(a, m) {
-                        self.flush(a);
-                        return Err(e);
-                    }
+                // Every copy of CONF the window takes gets an ACK, so a
+                // lost ACK costs the initiator one retry.
+                Msg::Conf(..) => {
+                    self.ack_now(a);
+                    Ok(())
                 }
+                Msg::Sync(n, q, op) => self.sync_msg(a, n, q, op),
+                Msg::Init(_) | Msg::Resp(..) => Ok(()),
             }
         }
         self.flush(a);
-        Ok(())
+        result
     }
     pub fn tick(&mut self, t: Now) {
         self.at(t);
@@ -517,7 +517,7 @@ impl Node {
             self.net.bad.retain(|_, t| *t > now);
             // A clock below the floor is known wrong: GC would keep what
             // has expired and sign tombstones with lifetimes cut short.
-            let expired = if self.behind() {
+            let due = if self.behind() {
                 self.log(
                     "clock",
                     json!({"level":"error","reason":Reason::Clock,"floor":self.floor,"unix":t.unix}),
@@ -526,31 +526,30 @@ impl Node {
             } else {
                 self.db.gc(t.unix)
             };
-            for (path, s) in expired {
-                if self
-                    .write(Write {
-                        path: &path,
-                        value: &[],
-                        props: &[],
-                        flags: 3,
-                        expires: t.unix + APP_TTL,
-                    })
-                    .is_ok()
-                {
-                    self.db.shadow.insert(path, s);
+            // A tombstone refused locally is tried again at the next GC,
+            // its shadow_until kept (D-22).
+            for (path, expires) in due {
+                let w = Write {
+                    path: &path,
+                    value: &[],
+                    props: &[],
+                    flags: 3,
+                    expires,
+                };
+                if let Err(e) = self.write(w) {
+                    self.log("tombstone", json!({"level":"warn","path":path,"reason":e}));
                 }
             }
             self.routes();
         }
         self.net.assemblies.expire(now);
-        self.repair_tick(now);
+        self.sync_tick();
         // Republished at half its lifetime; a failed one is retried.
         if self.announced && (self.status_due || self.status_aging()) {
             self.announce()
         }
-        if now >= self.repair.sum_due {
-            self.summaries()
-        }
+        self.sub_tick();
+        self.push_tick();
         for a in self.net.links.keys().copied().collect::<Vec<_>>() {
             self.retry(a)
         }

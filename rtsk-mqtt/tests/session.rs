@@ -26,9 +26,11 @@ fn connect() -> Connect {
 }
 fn broker() -> Broker {
     let mut b = Broker::new([1; 16], 16384);
-    b.names.insert("a".into(), [1; 16]);
-    b.names.insert("b".into(), [2; 16]);
+    b.set_names(names(&[("a", 1), ("b", 2)]));
     b
+}
+fn names(l: &[(&str, u8)]) -> std::collections::BTreeMap<String, [u8; 16]> {
+    l.iter().map(|(n, i)| (n.to_string(), [*i; 16])).collect()
 }
 fn record(value: u8) -> Record {
     Record {
@@ -218,9 +220,9 @@ fn exclusion_discards_pending_delivery_even_after_rejoin() {
     b.stored(([2; 16], "temp".into()), record(7));
     assert!(b.next(&mut c, 1).is_some());
     b.close(&c, at(2));
-    b.names.remove("a");
+    b.set_names(names(&[("b", 2)]));
     b.prune(|_, _| false);
-    b.names.insert("a".into(), [1; 16]);
+    b.set_names(names(&[("a", 1), ("b", 2)]));
     let (mut c, _) = b.open(&setup, Rights::default(), 2, at(3));
     assert!(b.next(&mut c, 4).is_none());
 }

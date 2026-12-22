@@ -16,14 +16,31 @@ Format:
 
 ---
 
+## D-24 [ ] core: a ring partner can keep a node's first sync incomplete
+- found: 2026-12-22, review of SYNC_LONG in block 13 | repro: a malicious ring partner answers each first sync of a new or data-lost node slowly enough to end it incomplete (SYNC_QUERIES or SYNC_LONG) instead of failed; `rtsk-core/src/node/sync.rs` walks the ring only after a failure, so the next attempt goes to the same partner
+- expected / actual: the node reaches a complete first sync with another member / it stays in first-contact mode, and without its seq file it cannot sign, as long as the partner wants
+- fix:
+
+## D-23 [ ] core: an own record refused while the seq file is lost does not raise the next sequence
+- found: 2026-12-22, review of the lost seq fix in block 13 | repro: a node without its seq file receives in its first sync an own record refused as `quota` or `future`; `rtsk-core/src/node.rs` counts only signed-and-accepted own records as seen, and the refusal memory keeps `version`/`node` in `node/sync.rs` from asking for it again
+- expected / actual: the next sequence goes above every own sequence the network holds / the comparison of the own vertex counts as done without that record, and settle can choose a next sequence at or below it, reusing a sequence
+- fix:
+
+## D-22 [x] core: a failed GC tombstone loses the shadow, and the replaced version can come back
+- found: 2026-12-21, task 13.1 | repro: an own record expires before its shadow_until while the tombstone write fails (quota, or a sequence reservation pending); `rtsk-core/src/node.rs` `tick` removes the record and its shadow in `db.gc` and inserts the shadow again only when the write succeeds
+- expected / actual: the shadow is kept and the tombstone retried at the next GC / the shadow is gone, no tombstone is ever signed, and a node that still holds the replaced longer-lived version spreads it again
+- design (13.1): the author keeps shadow_until and retries the GC tombstone at each GC until it is accepted locally; 13.5 codes it
+- fix: task 13.5, rtsk-core `a_gc_tombstone_is_retried`
+
 ## D-21 [x] node: a backward step of the system clock delays MQTT will delivery and session expiry
 - found: 2026-12-20, review of task 12.4 | repro: connect a client with a will delay or session expiry, step the system clock back one hour; `rtsk-node/src/mqtt.rs` `now()` is wall-clock seconds and drives the will `due` and session `until` in `rtsk-mqtt/src/broker.rs`
 - expected / actual: the will is sent and the session expires after their intervals / both are delayed by the size of the step (the D-19 class in the MQTT layer); message expiry tied to record `expires` must stay on Unix time
 - fix: commit `fix: MQTT timers on the monotonic clock (D-21)`, rtsk-mqtt `timers_ignore_wall_clock_steps`
 
-## D-20 [ ] core: a deleted record comes back when repair of its author runs after the tombstone expired
+## D-20 [x] core: a deleted record comes back when repair of its author runs after the tombstone expired
 - found: 2026-12-20, task 12.4 | repro: heavy test `expired_tombstone_after_author_loses_snapshot` with 1 s instead of 2*SUM_PERIOD before the clock step
 - expected / actual: a deleted record does not come back / node 1's mark for A stays below A's tombstone; its repair of A runs only after the tombstone expired and was collected everywhere, A's DONE is refused as `unverified`, the mark stays 0 until A writes again, and node 1 accepts the deleted record from node 2 restored from an old snapshot
+- fix: task 13.5: marks are gone and a tombstone outlives every version it supersedes, rtsk-core `a_deleted_record_does_not_return_after_app_ttl`; an author that lost its data deletes with APP_TTL only, the documented limit that the simulator `expired_tombstone_after_author_loses_snapshot` now asserts
 
 ## D-19 [x] core: a backward step of the system clock stalls every protocol timer
 - found: 2026-12-20, audit | repro: run a node, step the system clock back by one hour (an RTC ahead of NTP at boot); `Node::tick` and `Node::udp` get Unix milliseconds from `SystemTime` (rtsk-node/src/runtime.rs `now`)

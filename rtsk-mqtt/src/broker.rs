@@ -241,7 +241,7 @@ pub struct Record {
     pub origin: u64,
 }
 pub struct Broker {
-    pub names: Names,
+    names: Names,
     own: Id,
     db: Map<Topic, Record>,
     // Local wills are never signed, forwarded or included in snapshots.
@@ -250,6 +250,9 @@ pub struct Broker {
     index: Map<String, Set<(Key, String)>>,
     limit: usize,
     gate: Gate,
+    /// The union of the sessions' filters may have changed since
+    /// [`Broker::changed_filters`] last reported it.
+    refilter: bool,
 }
 impl Broker {
     pub fn new(own: Id, limit: usize) -> Self {
@@ -261,6 +264,7 @@ impl Broker {
             sessions: Map::new(),
             index: Map::new(),
             limit,
+            refilter: true,
             // Until the node sets the manifest's gate no request is delivered.
             gate: Box::new(|_, p| !p.starts_with("_to/")),
         }
@@ -290,6 +294,29 @@ impl Broker {
                 }
             }
         }
+    }
+    /// Replace the manifest's names: name filters resolve to other IDs.
+    pub fn set_names(&mut self, names: Names) {
+        self.names = names;
+        self.refilter = true;
+    }
+    /// The union of the filters of all sessions, disconnected ones not yet
+    /// expired included, as the node announces it in `_sub`: the first
+    /// level a member ID in lowercase hex, `+` or a lone `#`. A filter whose
+    /// name the current names do not resolve is left out.
+    pub fn filters(&self) -> Set<String> {
+        let all = self.sessions.values().flat_map(|s| s.subs.keys());
+        all.filter_map(|f| match f.split_once('/') {
+            None | Some(("+", _)) => Some(f.clone()),
+            Some((a, p)) => resolve(a, &self.names).map(|id| format!("{}/{p}", hex(&id))),
+        })
+        .collect()
+    }
+    /// The union of [`Broker::filters`] when a subscription, an
+    /// unsubscription, the end or expiry of a session or new names may
+    /// have changed it since the last call; the first call reports it.
+    pub fn changed_filters(&mut self) -> Option<Set<String>> {
+        std::mem::take(&mut self.refilter).then(|| self.filters())
     }
     pub fn sessions(&self) -> usize {
         self.sessions.len()
@@ -362,6 +389,7 @@ impl Broker {
     }
     fn remove(&mut self, key: &Key) {
         if let Some(s) = self.sessions.remove(key) {
+            self.refilter |= !s.subs.is_empty();
             for f in s.subs.keys() {
                 self.indexed(key, f, false)
             }
@@ -596,6 +624,7 @@ impl Broker {
             return 0x97;
         }
         let new = s.subs.insert(f.clone(), (opt, sub)).is_none();
+        self.refilter |= new;
         if opt >> 4 == 0 || opt >> 4 == 1 && new {
             let local = self.local.iter().filter(|(t, _)| !self.db.contains_key(*t));
             for (t, r) in self.db.iter().chain(local) {
@@ -645,6 +674,7 @@ impl Broker {
                             .remove(&f)
                             .is_some()
                         {
+                            self.refilter = true;
                             0
                         } else {
                             17
@@ -1132,5 +1162,110 @@ mod gate_tests {
         };
         assert!(b.route(&c, &p).is_ok());
         assert!(b.will(&c, p, 60, at(1)).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+    fn conn(id: &str, expiry: u32) -> Connect {
+        Connect {
+            clean: false,
+            user: "u".into(),
+            id: id.into(),
+            password: None,
+            keep: 15,
+            props: Props {
+                expiry: Some(expiry),
+                ..Default::default()
+            },
+            will: None,
+        }
+    }
+    fn sub(b: &mut Broker, c: &Connection, f: &str) {
+        b.control(c, Packet::Subscribe(1, None, vec![(f.into(), 1)]))
+            .unwrap();
+    }
+    fn unsub(b: &mut Broker, c: &Connection, f: &str) {
+        b.control(c, Packet::Unsubscribe(1, vec![f.into()]))
+            .unwrap();
+    }
+    fn set(list: &[&str]) -> Option<Set<String>> {
+        Some(list.iter().map(|f| f.to_string()).collect())
+    }
+    fn broker() -> Broker {
+        let mut b = Broker::new([1; 16], 64);
+        b.set_names([("me".into(), [1; 16]), ("gw".into(), [2; 16])].into());
+        b
+    }
+    /// The union of all sessions' filters with names resolved to IDs; a
+    /// filter two sessions hold stays until both drop it.
+    #[test]
+    fn union_and_unsubscribe() {
+        let mut b = broker();
+        let (me, gw) = (hex(&[1; 16]), hex(&[2; 16]));
+        assert_eq!(b.changed_filters(), set(&[]));
+        assert_eq!(b.changed_filters(), None);
+        let (c, _) = b.open(&conn("a", 0), Rights::default(), 1, at(0));
+        let (d, _) = b.open(&conn("b", 0), Rights::default(), 2, at(0));
+        sub(&mut b, &c, "gw/temp/#");
+        sub(&mut b, &c, "+/x");
+        sub(&mut b, &d, "+/x");
+        sub(&mut b, &d, "#");
+        sub(&mut b, &d, &format!("{me}/y"));
+        let gw_temp = format!("{gw}/temp/#");
+        let me_y = format!("{me}/y");
+        assert_eq!(b.changed_filters(), set(&["#", "+/x", &gw_temp, &me_y]));
+        // Subscribing to a held filter again changes nothing.
+        sub(&mut b, &d, "#");
+        assert_eq!(b.changed_filters(), None);
+        unsub(&mut b, &c, "+/x");
+        assert_eq!(b.changed_filters(), set(&["#", "+/x", &gw_temp, &me_y]));
+        unsub(&mut b, &d, "+/x");
+        unsub(&mut b, &d, "#");
+        assert_eq!(b.changed_filters(), set(&[&gw_temp, &me_y]));
+        unsub(&mut b, &d, "nothing/held");
+        assert_eq!(b.changed_filters(), None);
+        // A session that ends without expiry takes its filters along.
+        b.close(&c, at(1));
+        assert_eq!(b.changed_filters(), set(&[&me_y]));
+    }
+    /// A disconnected session counts until it expires; a clean start
+    /// drops the old session's filters.
+    #[test]
+    fn persistent_sessions_until_expiry() {
+        let mut b = broker();
+        b.changed_filters();
+        let (c, _) = b.open(&conn("a", 10), Rights::default(), 1, at(0));
+        sub(&mut b, &c, "+/x");
+        b.changed_filters();
+        b.close(&c, at(1));
+        b.tick(at(10));
+        assert_eq!(b.changed_filters(), None);
+        assert_eq!(b.filters(), set(&["+/x"]).unwrap());
+        b.tick(at(11));
+        assert_eq!(b.changed_filters(), set(&[]));
+        let (c, _) = b.open(&conn("a", 10), Rights::default(), 2, at(20));
+        sub(&mut b, &c, "+/y");
+        b.close(&c, at(21));
+        b.changed_filters();
+        let mut clean = conn("a", 10);
+        clean.clean = true;
+        b.open(&clean, Rights::default(), 3, at(22));
+        assert_eq!(b.changed_filters(), set(&[]));
+    }
+    /// A name the current names do not resolve is left out; new names
+    /// report the union again.
+    #[test]
+    fn names_resolve_again() {
+        let mut b = broker();
+        let (c, _) = b.open(&conn("a", 0), Rights::default(), 1, at(0));
+        sub(&mut b, &c, "pump/x");
+        sub(&mut b, &c, "gw/x");
+        let gw = format!("{}/x", hex(&[2; 16]));
+        assert_eq!(b.changed_filters(), set(&[&gw]));
+        b.set_names([("pump".into(), [3; 16])].into());
+        let pump = format!("{}/x", hex(&[3; 16]));
+        assert_eq!(b.changed_filters(), set(&[&pump]));
     }
 }

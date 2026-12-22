@@ -75,6 +75,20 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "sync"
+path = "fuzz_targets/sync.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sub"
+path = "fuzz_targets/sub.rs"
+test = false
+doc = false
+bench = false
+
 # Not a fuzz target: writes the seed corpora (scripts/fuzz.sh runs it).
 [[example]]
 name = "seeds"

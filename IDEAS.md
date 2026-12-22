@@ -153,3 +153,40 @@ why, keep the entry so it is not proposed again).
   size, and end the session at once when a numbered datagram in flight no
   longer fits, instead of waiting for RETRIES
 - cost / risk: small, core only; no wire change
+
+## IDEA-13 [ ] Narrow the announced `_sub` by each client's subscribe rights (2026-12-21)
+- problem: the broker's union holds filters as clients subscribed them; a
+  client allowed only `gw/temp/#` that subscribes to `#` makes its node
+  announce `#`, so every author pushes it everything (review of task 13.3,
+  rtsk-mqtt `Broker::filters`)
+- idea: intersect each session's filters with its ACL subscribe list before
+  the union, or announce the ACL list when it is narrower than the filter
+- cost / risk: small, broker only; more push traffic saved than code added
+  only where clients subscribe wider than allowed
+
+## IDEA-14 [+] Seed the interest catch-up from the `_sub` held at start (2026-12-21)
+- accepted: block 13: the restored `_sub` records seed the catch-up, and
+  a member without one is caught up only on own writes since the start
+  or since it was added (found on the join stand run)
+- problem: the value of each member's `_sub` at its last catch-up lives in
+  memory; after an author restarts, the next `_sub` it stores from each
+  member (a change, or the rewrite at half of APP_TTL) is compared with
+  `[]` and every matching own record is pushed again: about N × own base
+  per restart (review of task 13.4, rtsk-core/src/node/push.rs)
+- idea: take the `_sub` records restored from the snapshot as the starting
+  values; PROTOCOL.md Push ("none counts as `[]`") changes for that case
+- cost / risk: a few lines; a write missed while the author was down still
+  arrives by sync, as today
+
+## IDEA-15 [ ] One source of the base for a joining node (2026-12-22)
+- problem: a node whose first sync is still running is also the partner
+  of other members' syncs (its ring predecessor, random ones); each of
+  those initiators sends it every record it lacks, the same records its
+  own sync is fetching. Stand `join` (120 × 1 MiB over 10 Mbit/s): the
+  partner sent 90k datagrams and two initiators 103k more, join took
+  193-213 s against 110 s in block 12 (limit 240 s)
+- idea: a node answers OPEN busy while its own first sync runs, unless
+  the initiator has not completed its first sync either (a flag in OPEN,
+  so a network started cold does not refuse itself)
+- cost / risk: a wire change in OPEN and a busy rule; risk of slower
+  first syncs at a cold start of many nodes

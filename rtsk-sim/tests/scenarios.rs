@@ -3,7 +3,7 @@ use rtsk_core::{
     consts::*,
     id::{Id, hex, id},
     manifest::Rule,
-    record::{Reason, Record, Write},
+    record::{RECORD_MIN, Reason, Record, Write},
 };
 use rtsk_sim::{Action, Link, Sim, key, manifest, root};
 
@@ -17,14 +17,39 @@ fn put(sim: &mut Sim, i: usize, path: &str, value: &[u8]) -> Id {
     sim.publish(i, i, path, value, None).unwrap();
     sim.node(i).db.get(sim.id(i), path).unwrap().hash
 }
-fn converge(sim: &mut Sim) {
-    for _ in 0..2 * SUM_PERIOD / 100 {
+/// The default sync period.
+const PERIOD: u64 = 60_000;
+/// The convergence bound of `n` members: 2D + 1 sync periods with
+/// D = ceil((n - 1) / 2).
+fn bound(n: usize) -> u64 {
+    (2 * (n as u64 - 1).div_ceil(2) + 1) * PERIOD
+}
+/// Run until every running node has completed a sync it started (fresh
+/// nodes have no seq file and write only then) and the `_sub` of every
+/// node, written SUB_START after its start, has spread.
+fn ready(sim: &mut Sim) {
+    let n = sim.obs.bytes.len();
+    let end = sim.now + bound(n);
+    while !(0..n).all(|i| !sim.running(i) || sim.node(i).synced()) {
+        assert!(sim.now < end, "no first sync by {} ms", sim.now);
+        sim.run(100);
+    }
+    if sim.now < SUB_START + 2000 {
+        sim.run(SUB_START + 2000 - sim.now)
+    }
+}
+/// Run until the trees of all running nodes are equal, within the
+/// convergence bound; returns the time it took.
+fn converge(sim: &mut Sim) -> u64 {
+    let start = sim.now;
+    let n = sim.obs.bytes.len();
+    while sim.now < start + bound(n) {
         sim.run(100);
         if sim.converged() {
-            return;
+            return sim.now - start;
         }
     }
-    panic!("summaries diverged at {} ms", sim.now)
+    panic!("trees diverged at {} ms", sim.now)
 }
 
 #[test]
@@ -38,7 +63,7 @@ fn deterministic() {
                 ..link(0.1)
             },
         );
-        s.run(300);
+        ready(&mut s);
         let h = put(&mut s, 1, "sample", &[7; 4000]);
         s.run(6000);
         assert!(s.obs.deliveries.contains_key(&(2, h)));
@@ -57,7 +82,6 @@ fn c8_unknown_source() {
     let r = Record::sign(
         &key(2),
         s.node(2).db.next,
-        s.node(2).db.mark(s.id(2)),
         Write {
             path: "must-not-appear",
             value: b"new",
@@ -67,7 +91,7 @@ fn c8_unknown_source() {
         },
     )
     .unwrap();
-    let msg = rtsk_core::wire::Msg::Rec(1, 0, vec![r.raw.to_vec()]);
+    let msg = rtsk_core::wire::Msg::Rec(1, vec![r.raw.to_vec()]);
     // Pair keys that are not node 2's key for node 1: node 0's for node 1,
     // node 2's for node 0, and none.
     let pair = |a: usize, b: usize| {
@@ -86,6 +110,10 @@ fn c8_unknown_source() {
     assert_eq!(s.node(1).snapshot(), snapshot);
 }
 
+/// C1, C2: 30 nodes at the pilot rate. Even nodes subscribe to
+/// everything, odd ones to nothing. Every update reaches every subscriber
+/// within 6 s (99.9% at 5% loss) and within 100 ms at p99 without loss;
+/// at 5% loss every update reaches every node within the convergence bound.
 #[test]
 #[ignore]
 fn c1_c2_pilot() {
@@ -99,7 +127,10 @@ fn c1_c2_pilot() {
             },
         );
         s.logging = false;
-        s.run(5000);
+        for i in (1..30).step_by(2) {
+            s.subscribe(i, &[]);
+        }
+        ready(&mut s);
         let mut sent = vec![];
         let rounds = if loss == 0.05 && burst == 1. { 40 } else { 10 };
         for round in 0..rounds {
@@ -109,46 +140,59 @@ fn c1_c2_pilot() {
                 s.run(if i % 3 == 2 { 334 } else { 333 });
             }
         }
-        s.run(2 * SUM_PERIOD);
-        let mut late = 0;
-        let mut slow = 0;
-        let mut missing = 0;
+        s.run(10_000);
+        let (mut late, mut slow, mut missing, mut count) = (0, 0, 0, 0);
         for (at, h, i) in &sent {
-            let mut max = 0;
-            for j in 0..30 {
-                if *i == j {
-                    continue;
-                }
+            for j in (0..30).step_by(2).filter(|j| j != i) {
+                count += 1;
                 match s.obs.deliveries.get(&(j, *h)) {
                     Some(t) => {
-                        max = max.max(*t - at);
+                        late += usize::from(*t - at > 6000);
                         slow += usize::from(*t - at > 100)
                     }
                     None => missing += 1,
                 }
             }
-            late += usize::from(max > 6000);
         }
         eprintln!(
-            "loss={loss} burst={burst}: {late}/{} late, {missing} missing, {slow} >100ms",
-            sent.len()
+            "loss={loss} burst={burst}: {count} subscriber deliveries, {late} late, {missing} missing, {slow} >100ms"
         );
-        assert_eq!(missing, 0);
         if loss == 0. {
-            assert!(slow * 100 <= sent.len() * 29)
+            assert_eq!(missing, 0);
+            assert!(slow * 100 <= count)
         }
         if loss == 0.05 && burst == 1. {
-            assert!(late * 1000 <= sent.len())
+            assert!((late + missing) * 1000 <= count);
         }
+        // A record that misses every push comes by sync: everything at
+        // every node within the convergence bound.
+        let start = s.now;
+        let all = |s: &Sim| {
+            (sent.iter()).all(|(_, h, _)| (0..30).all(|j| s.obs.deliveries.contains_key(&(j, *h))))
+        };
+        while !all(&s) {
+            assert!(s.now < start + bound(30), "not everywhere within the bound");
+            s.run(1000);
+        }
+        eprintln!(
+            "  every update at every node {:.1} sync periods after the last write",
+            (s.now - start) as f64 / PERIOD as f64
+        );
     }
 }
 
+/// C3: after ten minutes apart, within the convergence bound of the
+/// reconnection the trees of all nodes are equal. Half the nodes
+/// subscribe to nothing, so their part comes by sync.
 #[test]
 #[ignore]
 fn c3_partition() {
     let mut s = Sim::new(30, 32, link(0.));
     s.logging = false;
-    s.run(1000);
+    for i in (1..30).step_by(2) {
+        s.subscribe(i, &[]);
+    }
+    ready(&mut s);
     s.partition(15, false);
     for r in 0..60 {
         for i in 0..30 {
@@ -158,20 +202,30 @@ fn c3_partition() {
     }
     assert!(!s.converged());
     s.partition(15, true);
-    converge(&mut s);
-    assert_eq!(s.node(29).db.get(s.id(0), "pump").unwrap().value(), [59]);
+    let took = converge(&mut s);
+    eprintln!(
+        "C3: trees equal {:.1} sync periods after healing",
+        took as f64 / PERIOD as f64
+    );
+    for i in 0..30 {
+        assert_eq!(s.node(i).db.get(s.id(0), "pump").unwrap().value(), [59]);
+    }
 }
 
+/// C4: a restart with current, old or missing state. After its first
+/// complete sync the node holds its own records and every record its
+/// partner holds, and its new writes supersede its earlier ones.
 #[test]
 #[ignore]
 fn c4_restart() {
     for mode in 0..3 {
         let mut s = Sim::new(3, 55, link(0.));
-        s.run(1000);
+        ready(&mut s);
         let first = put(&mut s, 0, "first", b"snapshot");
         let old = s.node(0).snapshot();
         put(&mut s, 0, "second", b"recovery");
         put(&mut s, 0, "latest", b"old");
+        put(&mut s, 1, "peer", b"1");
         s.run(2000);
         let fresh = s.node(0).snapshot();
         s.obs.deliveries.clear();
@@ -189,33 +243,40 @@ fn c4_restart() {
             // delivery from process launch on the namespace stand.
             assert_eq!(s.obs.deliveries[&(0, first)], s.now)
         } else {
-            // Without its seq file the node writes after its startup window.
+            // Without its seq file the node writes after its first sync.
             assert!(s.publish(0, 0, "early", b"x", None).is_err());
-            s.run(1000);
         }
-        let h = put(&mut s, 0, "latest", b"new");
-        let deadline = s.now + 2 * SUM_PERIOD;
-        let mut converged = false;
-        while s.now < deadline {
+        let start = s.now;
+        while !s.node(0).synced() {
+            assert!(s.now < start + 2 * PERIOD, "mode {mode}: no first sync");
             s.run(100);
-            converged |= s.converged();
         }
-        assert!(converged, "restart mode {mode}");
+        eprintln!(
+            "C4 mode {mode}: first sync {} ms after the restart",
+            s.now - start
+        );
+        let db = &s.node(0).db;
+        assert_eq!(db.get(s.id(0), "first").unwrap().hash, first);
+        assert_eq!(db.get(s.id(0), "second").unwrap().value(), b"recovery");
+        assert_eq!(db.get(s.id(0), "latest").unwrap().value(), b"old");
+        assert!(db.get(s.id(1), "peer").is_some());
+        let h = put(&mut s, 0, "latest", b"new");
+        s.run(2000);
         for i in 0..3 {
-            let db = &s.node(i).db;
-            assert_eq!(db.get(s.id(0), "latest").unwrap().hash, h);
-            assert_eq!(db.get(s.id(0), "first").unwrap().hash, first);
-            assert_eq!(db.get(s.id(0), "second").unwrap().value(), b"recovery");
+            assert_eq!(s.node(i).db.get(s.id(0), "latest").unwrap().hash, h);
         }
+        assert!((0..3).all(|i| s.node(i).db.clones == 0));
     }
 }
 
+/// C9: at 5% loss a manifest loaded on one node is effective at every
+/// member within 10 s, and the revoked member is isolated.
 #[test]
 #[ignore]
 fn c9_revoke_return() {
     let mut s = Sim::new(30, 99, link(0.05));
     s.logging = false;
-    s.run(START_WAIT + 100);
+    ready(&mut s);
     let old = put(&mut s, 29, "before", b"x");
     s.run(2000);
     let snapshot = s.node(29).snapshot();
@@ -232,7 +293,7 @@ fn c9_revoke_return() {
     assert_eq!(s.node(29).db.manifest.serial, 1);
     let revoked = put(&mut s, 29, "revoked", b"x");
     let private = put(&mut s, 0, "private", b"secret");
-    s.run(2 * SUM_PERIOD);
+    s.run(2 * PERIOD);
     assert!(!s.obs.deliveries.contains_key(&(29, private)));
     assert!((0..29).all(|i| !s.obs.deliveries.contains_key(&(i, revoked))));
     // The operator loads the removal on it: it saves the manifest and stops.
@@ -245,8 +306,15 @@ fn c9_revoke_return() {
     let back = m.sign(&root()).unwrap();
     s.act(Action::Load(0, back.clone()));
     s.run(10000);
+    for i in 0..29 {
+        assert_eq!(s.node(i).db.manifest.serial, 3, "node {i}")
+    }
     s.join(29, back, &snapshot);
-    s.run(2 * SUM_PERIOD);
+    let start = s.now;
+    while !s.node(29).synced() {
+        assert!(s.now < start + 2 * PERIOD);
+        s.run(100);
+    }
     assert_eq!(
         s.node(29).db.get(s.id(0), "private").unwrap().value(),
         b"secret"
@@ -257,11 +325,14 @@ fn c9_revoke_return() {
     assert!((0..29).all(|i| s.obs.deliveries.contains_key(&(i, again))));
 }
 
+/// C11: after four days away, the first complete sync after the return
+/// leaves the node with the current records its partner holds, deletions
+/// included.
 #[test]
 #[ignore]
 fn c11_offline_four_days() {
     let mut s = Sim::new(3, 59, link(0.));
-    s.run(1000);
+    ready(&mut s);
     s.publish(0, 0, "removed", b"old", Some(TTL_MAX as u32))
         .unwrap();
     s.publish(0, 0, "short", b"gone", Some(60)).unwrap();
@@ -278,17 +349,23 @@ fn c11_offline_four_days() {
     }
     s.run(61_000);
     s.restart(2, &snapshot, false);
-    s.run(2 * SUM_PERIOD);
+    let start = s.now;
+    while !s.node(2).synced() {
+        assert!(s.now < start + 2 * PERIOD);
+        s.run(100);
+    }
     for i in 0..3 {
         let db = &s.node(i).db;
-        // A renewed deletion marker may be required by shadow_until.
-        let removed = db.get(s.id(0), "removed");
-        assert!(removed.is_none_or(|r| r.flags & 1 == 1));
+        let removed = db.get(s.id(0), "removed").unwrap();
+        assert_eq!(removed.flags & 1, 1, "node {i}");
         assert_eq!(
-            removed.map(|r| r.hash),
-            s.node(0).db.get(s.id(0), "removed").map(|r| r.hash)
+            removed.hash,
+            s.node(0).db.get(s.id(0), "removed").unwrap().hash
         );
-        assert!(db.get(s.id(0), "short").is_none());
+        assert!(
+            db.get(s.id(0), "short")
+                .is_none_or(|r| r.expires <= s.unix_ms(i) / 1000)
+        );
         assert_eq!(db.get(s.id(0), "long").unwrap().value(), b"kept");
     }
 }
@@ -309,15 +386,14 @@ fn c5_full_replica() {
     for author in 0..30 {
         let k = key(author);
         let a = id(k.verifying_key().as_bytes());
-        let mut prev = db.mark(a);
+        let mut prev = 0;
         for part in 0..4 {
             let path = format!("bulk/{part}");
-            // Fixed fields + signature take 114 bytes per record.
-            let bytes = vec![author as u8; QUOTA_BYTES / 4 - 114 - path.len()];
+            // Fixed fields + signature take RECORD_MIN bytes per record.
+            let bytes = vec![author as u8; QUOTA_BYTES / 4 - RECORD_MIN - path.len()];
             let record = Record::sign(
                 &k,
                 prev + 1,
-                prev,
                 Write {
                     path: &path,
                     value: &bytes,
@@ -353,7 +429,7 @@ fn c5_full_replica() {
 #[ignore]
 fn change_address_and_cold_start() {
     let mut s = Sim::new(4, 22, link(0.));
-    s.run(1000);
+    ready(&mut s);
     s.act(Action::Address(1, ([10, 0, 1, 1], 7400).into()));
     s.run(1000);
     let h = put(&mut s, 1, "moved", b"moved");
@@ -389,7 +465,7 @@ fn offline_p4_and_rotation_during_partition() {
     s.stop(2);
     s.publish(0, 2, "switch", b"on", None).unwrap();
     s.restart(2, &snapshot, false);
-    s.run(2 * SUM_PERIOD);
+    s.run(2 * PERIOD);
     // The offline recipient gets the request as a record of its author,
     // for its application to act on; it signs nothing itself.
     let request = format!("_to/{}/switch", hex(&s.id(2)));
@@ -403,7 +479,7 @@ fn offline_p4_and_rotation_during_partition() {
     s.run(2000);
     assert_eq!(s.node(2).db.manifest.serial, 2);
     s.partition(2, true);
-    s.run(2 * SUM_PERIOD);
+    s.run(2 * PERIOD);
     assert_eq!(s.node(2).db.manifest.serial, 3);
     m.root_keys.remove(0);
     m.serial += 1;
@@ -428,7 +504,6 @@ fn quota_and_clone() {
     let clone = Record::sign(
         &key(0),
         original.seq,
-        original.prev,
         Write {
             path: &original.path,
             value: b"other",
@@ -471,11 +546,13 @@ fn cpu_dip() {
 #[test]
 #[ignore]
 fn expired_tombstone_after_author_loses_snapshot() {
-    // A node restored from an old snapshot keeps a record whose tombstone
-    // has expired until the record itself expires: no stream deletes
-    // records (D-11). The copy must not spread back to the other nodes.
+    // The documented limit of tombstone lifetime: an author that lost its
+    // data, and with it shadow_until, deletes a topic with a tombstone of
+    // APP_TTL. A node restored from an older snapshot after that tombstone
+    // expired brings the older version back by sync until it expires, and
+    // then it is gone everywhere.
     let mut s = Sim::new(3, 33, link(0.));
-    s.run(1000);
+    ready(&mut s);
     s.publish(0, 0, "orphan", b"old", Some(TTL_MAX as u32))
         .unwrap();
     s.run(1000);
@@ -485,9 +562,9 @@ fn expired_tombstone_after_author_loses_snapshot() {
     // before receiving the backed-up version from its live partner.
     s.restart(0, &[], false);
     s.publish(0, 0, "orphan", &[], None).unwrap();
-    // The live nodes repair the author before its tombstone expires; the
+    // The live nodes sync the author before its tombstone expires; the
     // clock step itself fires no timer (D-19).
-    s.run(2 * SUM_PERIOD);
+    s.run(2 * PERIOD);
     for i in 0..3 {
         s.set_clock(i, 4 * 86400 * 1000)
     }
@@ -497,15 +574,14 @@ fn expired_tombstone_after_author_loses_snapshot() {
     }
     s.restart(2, &stale, false);
     assert!(s.node(2).db.get(s.id(0), "orphan").is_some());
-    s.run(2 * SUM_PERIOD);
-    assert!(s.node(2).db.get(s.id(0), "orphan").is_some());
-    for i in 0..2 {
-        assert!(s.node(i).db.get(s.id(0), "orphan").is_none())
+    s.run(2 * PERIOD);
+    for i in 0..3 {
+        assert!(s.node(i).db.get(s.id(0), "orphan").is_some())
     }
     for i in 0..3 {
         s.set_clock(i, (TTL_MAX as i64 + 86400) * 1000)
     }
-    s.run(2 * SUM_PERIOD);
+    s.run(2 * PERIOD);
     for i in 0..3 {
         assert!(s.node(i).db.get(s.id(0), "orphan").is_none())
     }
@@ -525,7 +601,7 @@ fn mixed_load_hour() {
     );
     s.logging = false;
     // Fresh nodes write once their startup window has closed.
-    s.run(START_WAIT + 100);
+    s.run(SUB_START + 100);
     let hours = std::env::var("RTSK_SIM_HOURS")
         .map(|v| v.parse::<u16>().unwrap())
         .unwrap_or(1);
@@ -578,7 +654,7 @@ fn restart_from_old_snapshot_does_not_bridge_a_lost_tail() {
     // over that tail.
     let mut s = Sim::new(3, 55, link(0.));
     // Let the startup window close and one summary cycle chain the marks.
-    s.run(START_WAIT + SUM_PERIOD + 1000);
+    s.run(SUB_START + PERIOD + 1000);
     put(&mut s, 0, "first", b"snapshot");
     s.run(2000);
     let old = s.node(0).snapshot();
@@ -589,7 +665,7 @@ fn restart_from_old_snapshot_does_not_bridge_a_lost_tail() {
     s.restart(0, &old, false);
     s.restart(2, &p, false);
     put(&mut s, 0, "latest", b"new");
-    s.run(START_WAIT + 3 * SUM_PERIOD);
+    s.run(SUB_START + 3 * PERIOD);
     for i in 0..3 {
         let db = &s.node(i).db;
         assert!(db.get(s.id(0), "second").is_some(), "node {i}");
@@ -603,7 +679,7 @@ fn mixed_mtus_push_and_repair() {
     // node sends at the route MTU its host finds per address.
     let mut s = Sim::new(4, 77, link(0.));
     s.set_mtu(3, MTU_MIN);
-    s.run(START_WAIT + SUM_PERIOD + 1000);
+    s.run(SUB_START + PERIOD + 1000);
     for i in 0..4 {
         put(&mut s, i, &format!("live/{i}"), &[i as u8; 1000]);
     }
@@ -655,7 +731,7 @@ fn mixed_mtus_push_and_repair() {
 fn wall_clock_steps() {
     let mut s = Sim::new(5, 19, link(0.05));
     // Fresh nodes write once their startup window has closed.
-    s.run(START_WAIT + 100);
+    s.run(SUB_START + 100);
     let status = |s: &Sim| s.node(1).db.get(s.id(0), "_node").unwrap().seq;
     for (round, steps) in [[-3_600_000; 5], [86_400_000; 5]].into_iter().enumerate() {
         for (i, step) in steps.into_iter().enumerate() {
@@ -694,12 +770,12 @@ fn wall_clock_steps() {
 
 /// A node restarted with its clock a year behind the wall time in its
 /// snapshot signs nothing and keeps every record; peers' records it refuses
-/// as `future` raise no mark. Once the clock is corrected it writes again
+/// as `future` stay out of its base. Once the clock is corrected it writes again
 /// and repair brings what it refused.
 #[test]
 fn clock_behind_the_floor() {
     let mut s = Sim::new(3, 23, link(0.05));
-    s.run(START_WAIT + 100);
+    s.run(SUB_START + 100);
     put(&mut s, 2, "before", b"1");
     converge(&mut s);
     let snapshot = s.node(2).snapshot();
@@ -715,17 +791,17 @@ fn clock_behind_the_floor() {
         Err(rtsk_core::record::Reason::Clock)
     );
     let refused = put(&mut s, 0, "while-behind", b"1");
-    s.run(2 * SUM_PERIOD);
+    s.run(2 * PERIOD);
     assert!(!s.obs.deliveries.contains_key(&(2, refused)));
     assert!(s.node(2).db.get(s.id(2), "before").is_some());
-    assert!(s.node(2).db.mark(s.id(0)) < s.node(1).db.mark(s.id(0)));
+    assert!(s.node(2).db.get(s.id(0), "while-behind").is_none());
     let behind = s
         .obs
         .logs
         .iter()
         .filter(|l| l["node"] == 2 && l["event"] == "clock")
         .count();
-    assert!(behind >= 2 * SUM_PERIOD as usize / GC_PERIOD as usize - 1);
+    assert!(behind >= 2 * PERIOD as usize / GC_PERIOD as usize - 1);
     let status = |s: &Sim| s.node(0).db.get(s.id(2), "_node").unwrap().seq;
     let old_status = status(&s);
     // The clock is corrected.
@@ -737,4 +813,35 @@ fn clock_behind_the_floor() {
     assert!(s.obs.deliveries.contains_key(&(0, own)));
     // The status skipped while behind goes out at once.
     assert!(status(&s) > old_status);
+}
+
+/// Push by interest: a write with one subscriber among 30 nodes costs one
+/// REC to that subscriber and its ACK; nobody else gets a datagram for it.
+#[test]
+fn a_write_with_one_subscriber_among_thirty() {
+    let mut s = Sim::new(30, 13, link(0.));
+    for i in 0..30 {
+        s.subscribe(i, &[]);
+    }
+    s.subscribe(1, &["+/m/#"]);
+    s.run(SUB_START + 2 * PERIOD);
+    converge(&mut s);
+    assert!(s.node(0).subscribed(s.id(1), s.id(0), "m/x"));
+    assert!(!s.node(0).subscribed(s.id(2), s.id(0), "m/x"));
+    let quiet = s.obs.logs.len();
+    let before = s.obs.bytes.clone();
+    let h = put(&mut s, 0, "m/x", &[1; 100]);
+    s.run(500);
+    let to = |i: usize| serde_json::to_value(s.addr(i)).unwrap();
+    let rec: Vec<_> = (s.obs.logs[quiet..].iter())
+        .filter(|l| l["event"] == "send" && l["node"] == 0 && l["type"] == 1)
+        .map(|l| l["peer"].clone())
+        .collect();
+    assert_eq!(rec, [to(1)]);
+    let delta = |i: usize, kind: usize| s.obs.bytes[i][kind] - before[i][kind];
+    let (r, a) = (delta(0, 1), delta(1, 3));
+    println!("one subscriber among 30: REC {r} bytes, ACK {a} bytes");
+    assert!(s.obs.deliveries.contains_key(&(1, h)));
+    assert!((2..30).all(|i| !s.obs.deliveries.contains_key(&(i, h))));
+    assert!(r < 400 && a < 100, "{r} {a}");
 }

@@ -122,15 +122,33 @@ def status_of(i):
     return json.loads(command("status","--config",conf(i)))
 
 
+def bound(n):
+    """The convergence bound of n members in seconds: 2D + 1 sync periods,
+    D = ceil((n - 1) / 2) (PROTOCOL.md, Sync)."""
+    return (2*(n//2)+1)*args.sync
+
+
 def converged(nodes, deadline):
+    """C3: the tree roots (`summary`) of all nodes agree and each has
+    completed a sync of its own. Stand records live three days, so none is
+    near expiry and the roots must be equal."""
+    began=time.monotonic()
     while time.monotonic() < deadline:
         states = [status_of(i) for i in nodes]
-        if (all(s["summary"] == states[0]["summary"] and s["marks"] == states[0]["marks"]
-                for s in states) and time.monotonic() <= deadline):
-            print("Summary digests and author marks agree")
+        if (all(s["summary"] == states[0]["summary"] and s["synced"] for s in states)
+                and time.monotonic() <= deadline):
+            print(f"Tree roots agree after {time.monotonic()-began:.3f}s")
             return
         time.sleep(.2)
-    raise RuntimeError("record summaries or author marks did not converge")
+    raise RuntimeError("tree roots did not converge")
+
+
+def synced(i, deadline):
+    """C4: the node completes its first sync after a start."""
+    while not status_of(i)["synced"]:
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"node {i} did not complete a sync")
+        time.sleep(.2)
 
 
 def load_manifest(skip=()):
@@ -175,12 +193,15 @@ def latencies(path,timestamps=None):
 
 
 def readiness(nodes):
+    """Every node has a subscriber, no down peer, a completed sync and the
+    status and `_sub` of every node: a publication is then pushed to every
+    subscriber at once (a `_sub` is written SUB_START after the start)."""
     deadline=time.monotonic()+90
     waiting=set(nodes)
     while waiting and time.monotonic()<deadline:
         for i in list(waiting):
             status=status_of(i)
-            if (status["records"]>=len(nodes) and not status["down"]
+            if (status["records"]>=2*len(nodes) and not status["down"] and status["synced"]
                     and status["diag"].get("mqtt.subscriptions",0)>=1):
                 waiting.remove(i)
         if waiting:
@@ -283,7 +304,8 @@ def mixed_stats(receipts,bulk,small):
 
 
 def drops(nodes):
-    reasons=("mac","replay","member","format","version","session")
+    # No forgery reaches the sync layer, so `sync` must not rise.
+    reasons=("mac","replay","member","format","version","session","sync")
     return {i:{r:status_of(i)["diag"].get(f"drop.{r}",0) for r in reasons} for i in nodes}
 
 
@@ -356,7 +378,7 @@ def spoof(n):
     # Attack until the last publication, then require the pilot delay.
     attack(began+10*(args.samples-1),"live")
     check(args.samples,nodes,max(0,began+10*(args.samples-1)+75-time.monotonic()),100,.99)
-    converged(nodes,time.monotonic()+60)
+    converged(nodes,time.monotonic()+bound(n))
     reference={}
     for path in logs.values():
         stamps={}
@@ -375,7 +397,7 @@ def spoof(n):
     watch(n)
     readiness(nodes)
     attack(0,"restarted",restarted={n})
-    converged(nodes,time.monotonic()+60)
+    converged(nodes,time.monotonic()+bound(n))
     counts={status_of(i)["records"] for i in nodes}
     if len(counts)!=1:
         raise RuntimeError(f"record counts differ: {counts}")
@@ -398,6 +420,8 @@ def scenario():
     initial=range(1,n if test=="join" else n+1)
     endpoints.update({i:f"10.77.0.{i}:7400" for i in all_nodes})
     admin("init","--network","bench")
+    with (run/"rtsk-admin/manifest.yaml").open("a") as out:
+        out.write(f"sync: {args.sync}\n")
     for i in initial:
         admin("add-node","--name",f"n{i}","--generate-key","--addr",endpoints[i])
     admin("sign")
@@ -449,7 +473,9 @@ def scenario():
                 sender=int(key.split('/')[0][1:])
                 if (sender<=n//2)!=(i<=n//2):
                     raise RuntimeError(f"partition leaked {key} to {i}")
-        deadline=time.monotonic()+60
+        # C3: down catch-ups bring the subscribers the other half's values,
+        # and the trees agree within the convergence bound of the healing.
+        deadline=time.monotonic()+bound(n)
         ctl("heal")
         check(count,initial,deadline-time.monotonic())
         return converged(initial,deadline)
@@ -486,7 +512,7 @@ def scenario():
             raise RuntimeError("join exceeded four minutes")
         publish(n,1,0,512)
         check(1,all_nodes,60)
-        converged(all_nodes,time.monotonic()+60)
+        converged(all_nodes,time.monotonic()+bound(n))
     if test=="revoke":
         admin("remove-node",f"n{n}")
         began=load_manifest(skip=[n])
@@ -555,9 +581,14 @@ def scenario():
             check(count+1,[n],60)
             stop(n,True)
             shutil.copyfile(old,snapshot)
-            deadline=time.monotonic()+60
+            # C4: after its first complete sync the node holds its own
+            # records the old snapshot lacks, and the trees agree.
+            deadline=time.monotonic()+bound(n)
+            began=time.monotonic()
             start(n)
             watch(n)
+            synced(n,deadline)
+            print(f"first sync complete {time.monotonic()-began:.3f}s from launch")
             check(count+1,[n],deadline-time.monotonic())
             converged(initial,deadline)
         if test=="addrchange":
@@ -571,6 +602,7 @@ if __name__=="__main__":
     p.add_argument("--nodes",type=int,choices=range(3,31),help="members (5 for spoof, else 30)")
     p.add_argument("--samples",type=int,help="publications per node (12 for spoof, else 3)")
     p.add_argument("--loss",type=int,default=0)
+    p.add_argument("--sync",type=int,default=10,help="sync period of the manifest in seconds (10)")
     args=p.parse_args()
     spoofing=args.test=="spoof"
     args.nodes=args.nodes or (5 if spoofing else 30)
@@ -578,6 +610,8 @@ if __name__=="__main__":
     if spoofing and args.loss:
         # A replayed datagram whose original was lost is a first delivery.
         p.error("spoof runs on the plain bridge without loss")
+    if not 10<=args.sync<=3600:
+        p.error("--sync must be 10..3600")
     if not 1<=args.samples<=255:
         p.error("--samples must be 1..255 to stay within topic quota")
     os.umask(0o077)

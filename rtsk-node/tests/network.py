@@ -168,10 +168,10 @@ def run(children):
 
     def settled(name):
         s = status(name)
-        return s['marks'].get(s['id'], 0) > 0
+        return s['synced']
 
     a, b, c = map(connect, tcp)
-    # Fresh data directories: own writes start after the startup window.
+    # Fresh data directories: own writes start after the first sync.
     wait_for(lambda: all(settled(n) for n in 'abc'))
     if '--external' in sys.argv[2:]:
         interoperability(tcp[0],status('a')['id'])
@@ -182,7 +182,11 @@ def run(children):
     kind, ack = request(c, 0x82, b'\0\x01\0' + string(b'+/state') + b'\0')
     assert kind == 0x90 and ack[-1] == 0, ack
     publish(a, b'a/state', b'local')
+    # C announces its filters in `_sub` SUB_START after its start at the
+    # latest; A then catches C up on the write.
+    c.settimeout(15)
     assert receive(c)[1].endswith(b'local')
+    c.settimeout(5)
     # P4: a request stays a record of its sender at `_to/<target>/<path>`;
     # the sender refuses what the target's accept_to does not allow.
     a_id, b_id = (status(n)['id'].encode() for n in 'ab')
@@ -250,9 +254,15 @@ def run(children):
         except subprocess.CalledProcessError:
             return False
     wait_for(readmitted)
+    # A write reaches a readmitted member that subscribes to it: by the
+    # catch-up once its `_sub` is out, SUB_START after its start at the
+    # latest.
+    b = connect(tcp[1])
+    kind, ack = request(b, 0x82, b'\0\x07\0' + string(b'+/again') + b'\0')
+    assert kind == 0x90 and ack[-1] == 0, ack
     publish(a, b'a/again', b'x')
-    mark = status('a')['marks'][a_id.decode()]
-    wait_for(lambda: status('b')['marks'].get(a_id.decode(), 0) >= mark)
+    b.settimeout(15)
+    assert receive(b)[1].endswith(b'x')
 
 
 with tempfile.TemporaryDirectory() as temp:

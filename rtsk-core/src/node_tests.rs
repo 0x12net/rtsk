@@ -53,13 +53,7 @@ pub(crate) fn session(n: &mut Node, from: Id) {
     link.series = None;
 }
 pub(crate) fn pair() -> (Node, Node) {
-    let (mut a, mut b) = starting_pair();
-    // Most tests start after the startup window.
-    for n in [&mut a, &mut b] {
-        n.start -= START_WAIT;
-        n.settle();
-    }
-    (a, b)
+    starting_pair()
 }
 /// Two fresh nodes inside their startup window.
 pub(crate) fn starting_pair() -> (Node, Node) {
@@ -126,6 +120,12 @@ pub(crate) fn pump(a: &mut Node, b: &mut Node, t: u64) {
         }
     }
 }
+/// The default sync period.
+pub(crate) const PERIOD: u64 = 60_000;
+/// An authenticated datagram that asks for nothing: an ACK without ranges.
+pub(crate) fn hello() -> Msg {
+    Msg::Ack(vec![], 8)
+}
 /// The tag of a node's current session with `peer`.
 pub(crate) fn tag(n: &Node, peer: Id) -> Tag {
     n.net.links[&peer].session.as_ref().unwrap().tag
@@ -143,7 +143,7 @@ fn delivery_and_sessions() {
     pump(&mut a, &mut b, 11000);
     assert_eq!(b.db.get(a.db.own, "x").unwrap().value(), [8; 8000]);
     assert_eq!(tag(&a, b.db.own), t);
-    let sum = Msg::Sum([1; 16]);
+    let sum = hello();
     let drops = |n: &Node, k: &str| n.diag.get(&format!("drop.{k}")).copied().unwrap_or(0);
     let (mac, session, replay) = (drops(&b, "mac"), drops(&b, "session"), drops(&b, "replay"));
     // The static pair key or no key: `mac`; another tag: `session`.
@@ -260,17 +260,17 @@ fn a_removed_member_gets_nothing() {
     let peer = b.db.own;
     assert!(!a.net.peers.contains_key(&peer) && a.net.keys.recv(&peer).is_none());
     let mut to_b = 0;
-    for t in (11000..11000 + 2 * SUM_PERIOD).step_by(20) {
+    for t in (11000..11000 + 2 * PERIOD).step_by(20) {
         a.tick(ms(t));
         to_b += sent(&mut a).iter().filter(|(to, _)| *to == addr(3)).count();
     }
     assert_eq!(to_b, 0);
     // B keeps running on the old manifest; A drops whatever it sends.
-    b.tick(ms(11000 + SUM_PERIOD * 2));
+    b.tick(ms(11000 + PERIOD * 2));
     let from_b = sent(&mut b);
     assert!(!from_b.is_empty());
     for (_, bytes) in from_b {
-        a.udp(ms(11000 + SUM_PERIOD * 2), addr(3), &bytes)
+        a.udp(ms(11000 + PERIOD * 2), addr(3), &bytes)
     }
     assert!(a.diag["drop.member"] > 0);
     assert!(sent(&mut a).is_empty() && !a.net.peers.contains_key(&peer));
@@ -332,7 +332,6 @@ fn loading_the_own_removal_persists_and_stops() {
     a.load(ms(13000), &back).unwrap();
     let mut b = restart(&back, 13000).unwrap();
     b.reserved(ms(13000), 13024);
-    b.start -= START_WAIT;
     pump(&mut a, &mut b, 13000);
     assert!(b.db.get(b.db.own, "kept").is_some());
     both_ways(&mut a, &mut b, 14000);
@@ -397,7 +396,6 @@ fn a_removed_member_that_restarted_is_readmitted() {
     let raw = b.db.signed.raw.clone();
     let mut b = Node::start(cfg, &raw, &b.snapshot(), 1, ms(50000)).unwrap();
     b.reserved(ms(50000), 60000);
-    b.start -= START_WAIT;
     a.load(ms(50000), &readmit(&a, other, 3)).unwrap();
     pump(&mut a, &mut b, 50000);
     assert_eq!(b.db.manifest.serial, 3);
@@ -535,7 +533,7 @@ fn diagnostic_events() {
     session(&mut a, b.db.own);
     let t = tag(&a, b.db.own);
     a.udp(ms(12000), addr(3), &[2]);
-    let sum = Msg::Sum([0; 16]);
+    let sum = hello();
     a.udp(ms(12001), addr(3), &sum.encode(b.db.own, t, 1, &[0; 32]));
     a.udp(
         ms(12001),
@@ -602,7 +600,7 @@ fn an_unknown_sender_gets_no_reply() {
     // itself, is answered.
     let (mut a, _) = pair();
     a.out.clear();
-    let outsider = Msg::Sum([1; 16]).encode([4; 16], [1; 4], 1, &[0; 32]);
+    let outsider = hello().encode([4; 16], [1; 4], 1, &[0; 32]);
     let init = Msg::Init([1; 16]).encode([4; 16], [0; 4], 0, &[0; 32]);
     let own = Msg::Init([1; 16]).encode(a.db.own, [0; 4], 0, &[0; 32]);
     for t in [11000, 12000] {
@@ -621,7 +619,7 @@ fn forged_datagrams_preserve_the_replica(kind in 1u8..=10, real in proptest::pre
     session(&mut a, b.db.own);
     let before=(replica(&a), a.net.links[&b.db.own].switched, tag(&a, b.db.own), a.net.learned.clone());
     let t = if real { tag(&a, b.db.own) } else { tag_bytes };
-    let mut packet=Msg::Sum([0;16]).encode(b.db.own,t,1,&[0;32]);
+    let mut packet=hello().encode(b.db.own,t,1,&[0;32]);
     packet[1]=kind;
     packet.truncate(PREFIX);
     packet.extend(body);
@@ -632,7 +630,7 @@ fn forged_datagrams_preserve_the_replica(kind in 1u8..=10, real in proptest::pre
 
 proptest::proptest! {
     #[test]
-    fn repair_recovers_random_overwrites_after_reordering_and_loss(
+    fn sync_recovers_random_overwrites_after_reordering_and_loss(
         timeline in proptest::collection::vec((0u8..8,proptest::prelude::any::<u8>(),proptest::prelude::any::<bool>()),1..32)
     ){
         let (mut a,mut b)=pair();
@@ -643,15 +641,16 @@ proptest::proptest! {
             if arrived {delivered.push((order,a.db.get(a.db.own,&path).unwrap().clone()))}
         }
         // Model loss before a new session. No direct retransmission
-        // survives, so the missing status and values must arrive via WANT.
+        // survives, so the missing status and values must arrive by sync.
         a.net.peers.clear();
         a.out.clear();
         a.net.links.clear();
         delivered.sort_by_key(|(order,_)|*order);
         for (_,record) in delivered{let _=b.db.accept(record,11);}
-        b.summaries();
-        pump(&mut a,&mut b,12000);
-        proptest::prop_assert_eq!(a.db.mark(a.db.own),b.db.mark(a.db.own));
+        for t in [12000, 12400, 12800] {
+            pump(&mut a,&mut b,t);
+        }
+        proptest::prop_assert_eq!(a.tree_root(),b.tree_root());
         for (topic,r) in &a.db.records{
             if topic.0==a.db.own{
                 proptest::prop_assert_eq!(b.db.records.get(topic).map(|v|v.hash),Some(r.hash));
@@ -663,12 +662,12 @@ proptest::proptest! {
 #[test]
 fn immediate_expiry_keeps_local_sequence_usable() {
     let (mut a, _) = pair();
-    let before = (a.db.next, a.db.mark(a.db.own));
+    let before = a.db.next;
     assert_eq!(
         a.publish(ms(11000), a.db.own, "x", b"now", &[], false, Some(0)),
         Err(Reason::Expired)
     );
-    assert_eq!((a.db.next, a.db.mark(a.db.own)), before);
+    assert_eq!(a.db.next, before);
     a.publish(ms(11000), a.db.own, "x", b"next", &[], false, None)
         .unwrap();
     a.publish(ms(11000), a.db.own, "x", b"", &[], true, Some(0))
@@ -796,7 +795,6 @@ fn status_republication() {
 }
 pub(crate) const REC: u8 = 1;
 pub(crate) const FRAG: u8 = 2;
-pub(crate) const FULL: u8 = 5;
 /// Datagram sizes to `to` among the commands of `n`, by type.
 pub(crate) fn sizes(n: &Node, to: SocketAddr, kind: u8) -> Vec<usize> {
     (n.out.iter())
@@ -884,34 +882,12 @@ fn a_roaming_member_leaves_no_sizes() {
     a.learn(b.db.own, y);
     assert!(!a.net.sizes.contains_key(&x) && a.net.sizes.contains_key(&addr(3)));
 }
-/// SUMFULL pages fill the route MTU: several pages of MTU_MIN before the
-/// answer, one page after it.
-#[test]
-fn summary_pages_follow_the_route_mtu() {
-    let (mut a, mut b) = pair();
-    linked(&mut a, &mut b);
-    for i in 0..40u8 {
-        a.db.marks.insert([i + 100; 16], 1);
-    }
-    let size = |a: &mut Node, b: &mut Node| {
-        a.out.clear();
-        let sum = b.seal(a.db.own, &Msg::Sum([0; 16])).unwrap();
-        a.udp(ms(12000), b.cfg.addrs[0], &sum);
-        sizes(a, addr(3), FULL)
-    };
-    let pages = size(&mut a, &mut b);
-    assert!(pages.len() > 1 && pages.iter().all(|n| *n <= MTU_MIN));
-    a.route_mtu(ms(12000), addr(3), 1200);
-    let pages = size(&mut a, &mut b);
-    assert_eq!(pages.len(), 1);
-    assert!(pages[0] > MTU_MIN && pages[0] <= 1200);
-}
 /// Every node accepts datagrams up to MTU_MAX, whatever its own routes.
 #[test]
 fn a_datagram_above_the_route_mtu_is_accepted() {
     let (mut a, _, victim) = trio();
-    let r = signed(4, 1, 0, "big", &[1; 900], 100);
-    let packet = Msg::Rec(1, 0, vec![r.raw.to_vec()]).to(&a, victim);
+    let r = signed(4, 1, "big", &[1; 900], 100);
+    let packet = Msg::Rec(1, vec![r.raw.to_vec()]).to(&a, victim);
     assert!(packet.len() > MTU_MIN);
     a.udp(ms(10100), addr(4), &packet);
     assert!(a.db.get(victim, "big").is_some());
@@ -948,8 +924,8 @@ fn a_status_with_too_many_addresses_is_refused() {
         )
     };
     let send = |a: &mut Node, seq, value: String| {
-        let r = signed(4, seq, seq - 1, "_node", value.as_bytes(), 100);
-        let m = Msg::Rec(seq as u32, 0, vec![r.raw.to_vec()]).to(a, victim);
+        let r = signed(4, seq, "_node", value.as_bytes(), 100);
+        let m = Msg::Rec(seq as u32, vec![r.raw.to_vec()]).to(a, victim);
         a.udp(ms(10100 + seq), from, &m);
     };
     send(&mut a, 1, status(9));
@@ -965,7 +941,7 @@ pub(crate) fn status_record(k: u8, seq: u64, addrs: &[SocketAddr]) -> Record {
         r#"{{"addr":[{}],"version":"0","manifest":1}}"#,
         list.join(",")
     );
-    signed(k, seq, seq - 1, "_node", value.as_bytes(), 100)
+    signed(k, seq, "_node", value.as_bytes(), 100)
 }
 #[test]
 fn a_status_cannot_take_another_members_address() {
@@ -973,7 +949,7 @@ fn a_status_cannot_take_another_members_address() {
     let x: SocketAddr = ([10, 9, 9, 3], 7400).into();
     // Mallory names the victim's manifest entry and an own endpoint.
     let r = status_record(3, 1, &[addr(4), addr(1), x]);
-    let m = Msg::Rec(1, 0, vec![r.raw.to_vec()]).to(&a, mallory);
+    let m = Msg::Rec(1, vec![r.raw.to_vec()]).to(&a, mallory);
     a.udp(ms(10100), addr(3), &m);
     assert!(a.db.get(mallory, "_node").is_some());
     assert_eq!(a.net.routes[&mallory], vec![addr(3), x]);
@@ -981,10 +957,10 @@ fn a_status_cannot_take_another_members_address() {
     // The victim roams; a later status of Mallory naming its new address
     // does not move it.
     let y: SocketAddr = ([10, 9, 9, 4], 7400).into();
-    a.udp(ms(10200), y, &Msg::Sum(a.digest()).to(&a, victim));
+    a.udp(ms(10200), y, &hello().to(&a, victim));
     assert_eq!(a.addr(victim), Some(y));
     let r = status_record(3, 2, &[y]);
-    let m = Msg::Rec(2, 0, vec![r.raw.to_vec()]).to(&a, mallory);
+    let m = Msg::Rec(2, vec![r.raw.to_vec()]).to(&a, mallory);
     a.udp(ms(10300), addr(3), &m);
     assert_eq!(a.db.get(mallory, "_node").unwrap().seq, 2);
     assert_eq!(a.addr(victim), Some(y));
@@ -1000,13 +976,13 @@ fn a_shared_status_address_routes_each_member_by_its_own_datagrams() {
     a.routes();
     assert_eq!(a.net.routes[&victim], vec![x, addr(4)]);
     assert_eq!(a.net.routes[&mallory], vec![addr(3), x]);
-    a.udp(ms(10100), addr(4), &Msg::Sum(a.digest()).to(&a, victim));
+    a.udp(ms(10100), addr(4), &hello().to(&a, victim));
     assert_eq!(a.addr(victim), Some(addr(4)));
-    a.udp(ms(10200), x, &Msg::Sum(a.digest()).to(&a, mallory));
+    a.udp(ms(10200), x, &hello().to(&a, mallory));
     assert_eq!(a.addr(mallory), Some(x));
     assert_eq!(a.addr(victim), Some(addr(4)));
     // The victim takes x back by sending from it, Mallory keeps it too.
-    a.udp(ms(10300), x, &Msg::Sum(a.digest()).to(&a, victim));
+    a.udp(ms(10300), x, &hello().to(&a, victim));
     assert_eq!(a.addr(victim), Some(x));
     assert!(!a.diag.keys().any(|k| k.starts_with("drop")));
 }
@@ -1015,8 +991,8 @@ fn a_replayed_or_late_datagram_does_not_move_the_route() {
     let (mut a, mut b) = pair();
     pump(&mut a, &mut b, 10000);
     let peer = b.db.own;
-    let early = b.seal(a.db.own, &Msg::Sum(a.digest())).unwrap();
-    let late = b.seal(a.db.own, &Msg::Sum(a.digest())).unwrap();
+    let early = b.seal(a.db.own, &hello()).unwrap();
+    let late = b.seal(a.db.own, &hello()).unwrap();
     let new: SocketAddr = ([10, 9, 9, 9], 7400).into();
     let other: SocketAddr = ([10, 9, 9, 8], 7400).into();
     // The peer moves; one datagram is enough to reach it there.
@@ -1047,8 +1023,8 @@ fn a_replayed_or_late_datagram_does_not_move_the_route() {
 fn a_forged_datagram_from_a_members_address_changes_nothing() {
     let (mut a, mallory, victim) = trio();
     let before = (replica(&a), a.net.routes.clone(), a.net.learned.clone());
-    let r = signed(4, 1, 0, "x", b"v", 100);
-    let rec = Msg::Rec(1, 0, vec![r.raw.to_vec()]);
+    let r = signed(4, 1, "x", b"v", 100);
+    let rec = Msg::Rec(1, vec![r.raw.to_vec()]);
     // Mallory's own session key under the victim's ID, from the victim's
     // address.
     let mut forged = rec.to(&a, mallory);
@@ -1070,12 +1046,12 @@ fn a_forged_datagram_from_a_members_address_changes_nothing() {
 fn an_address_moves_to_a_new_member() {
     let (mut a, mallory, victim) = trio();
     let x: SocketAddr = ([10, 9, 9, 4], 7400).into();
-    a.udp(ms(10100), x, &Msg::Sum(a.digest()).to(&a, victim));
+    a.udp(ms(10100), x, &hello().to(&a, victim));
     assert_eq!(a.addr(victim), Some(x));
     // The victim went offline; the address now belongs to Mallory's host.
-    a.udp(ms(10200), x, &Msg::Sum(a.digest()).to(&a, mallory));
+    a.udp(ms(10200), x, &hello().to(&a, mallory));
     assert_eq!(a.addr(mallory), Some(x));
-    a.udp(ms(10300), addr(4), &Msg::Sum(a.digest()).to(&a, victim));
+    a.udp(ms(10300), addr(4), &hello().to(&a, victim));
     assert_eq!(a.addr(victim), Some(addr(4)));
     assert!(!a.diag.keys().any(|k| k.starts_with("drop")));
 }
@@ -1137,7 +1113,7 @@ fn first_contact_at_a_bootstrap_address() {
     assert_eq!(b.db.get(a.db.own, "x").unwrap().value(), b"bootstrap");
     assert!(b.diag.keys().all(|k| !k.starts_with("drop")));
     // With a confirmed session the bootstrap address is no longer used.
-    a.tick(ms(11000 + SUM_PERIOD * 2));
+    a.tick(ms(11000 + PERIOD * 2));
     assert!(sent(&mut a).iter().all(|(_, d)| d[1] != INIT));
 }
 #[test]
@@ -1178,8 +1154,8 @@ fn a_failed_address_is_marked_for_one_member_only() {
     // Two members behind one address; one stops answering there.
     let (mut a, mallory, victim) = trio();
     let x: SocketAddr = ([10, 9, 9, 4], 7400).into();
-    a.udp(ms(10100), x, &Msg::Sum(a.digest()).to(&a, victim));
-    a.udp(ms(10100), x, &Msg::Sum(a.digest()).to(&a, mallory));
+    a.udp(ms(10100), x, &hello().to(&a, victim));
+    a.udp(ms(10100), x, &hello().to(&a, mallory));
     assert_eq!((a.addr(victim), a.addr(mallory)), (Some(x), Some(x)));
     a.publish(ms(10200), a.db.own, "x", b"v", &[], true, None)
         .unwrap();
@@ -1281,8 +1257,6 @@ fn captured_datagrams_of_an_earlier_session_are_refused() {
     // Both restart from their snapshots.
     let mut a = restart_from(&a, &a.snapshot(), 11, 12000);
     let mut b = restart_from(&b, &b.snapshot(), 12, 12000);
-    a.start -= START_WAIT;
-    b.start -= START_WAIT;
     pump(&mut a, &mut b, 12000);
     assert!(a.ready(pb) && b.ready(pa));
     let check = |b: &mut Node, t| {
@@ -1301,13 +1275,18 @@ fn captured_datagrams_of_an_earlier_session_are_refused() {
     // B crashes and loses its data directory, same key: it rejoins at
     // once and still refuses them.
     let mut b = restart_from(&b, &[], 13, 14000);
-    for t in (14000..14000 + START_WAIT + 400).step_by(400) {
+    // It writes after its first complete sync: A answered its earlier run
+    // within T/2, so that is the next round.
+    let mut t = 14000;
+    while b.lost {
         pump(&mut a, &mut b, t);
+        t += 400;
+        assert!(t < 14000 + PERIOD + 5000);
     }
     assert!(a.ready(pb) && b.ready(pa));
-    b.reserved(ms(20000), b.db.next + SEQ_BLOCK);
-    both_ways(&mut a, &mut b, 20000);
-    check(&mut b, 21000);
+    b.reserved(ms(t), b.db.next + SEQ_BLOCK);
+    both_ways(&mut a, &mut b, t);
+    check(&mut b, t + 1000);
 }
 /// INITs that cross, with every datagram delivered in a random order: one
 /// session results, the same on both sides.
@@ -1345,7 +1324,7 @@ fn simultaneous_inits() {
     }
 }
 /// Regression: in an INIT/INIT crossing the higher ID, once confirmed by
-/// the lower one's SUM, is not switched by a late copy of the lower one's
+/// the lower one's ACK, is not switched by a late copy of the lower one's
 /// CONF to the session the lower one has left.
 #[test]
 fn a_late_crossing_conf_does_not_split_the_session() {
@@ -1368,10 +1347,10 @@ fn a_late_crossing_conf_does_not_split_the_session() {
     hi.udp(ms(10002), lo_at, &lr[0]);
     lo.udp(ms(10002), hi_at, &hr[0]);
     let (lc, hc) = (datagrams(&mut lo, CONF), datagrams(&mut hi, CONF));
-    // The lower switches to the higher's session and answers with SUM,
+    // The lower switches to the higher's session and answers with ACK,
     // which confirms the higher.
     lo.udp(ms(10003), hi_at, &hc[0]);
-    let sums = datagrams(&mut lo, 4);
+    let sums = datagrams(&mut lo, ACK);
     for d in &sums {
         hi.udp(ms(10004), lo_at, d);
     }
@@ -1413,7 +1392,7 @@ fn a_member_roams_mid_session() {
     pump(&mut a, &mut b, 10000);
     let (pa, pb) = (a.db.own, b.db.own);
     let t0 = tag(&a, pb);
-    let late = b.seal(pa, &Msg::Sum(a.digest())).unwrap();
+    let late = b.seal(pa, &hello()).unwrap();
     // B moves to y and goes on in the same session: its first datagram
     // from there moves A's route.
     let y: SocketAddr = ([10, 9, 9, 9], 7400).into();
@@ -1438,22 +1417,23 @@ fn replies_follow_the_route_not_the_source() {
     let (mut a, mut b) = pair();
     pump(&mut a, &mut b, 10000);
     let peer = b.db.own;
-    let early = b.seal(a.db.own, &Msg::Sum([1; 16])).unwrap();
-    let early2 = b.seal(a.db.own, &Msg::Sum(a.digest())).unwrap();
-    let late = b.seal(a.db.own, &Msg::Sum(a.digest())).unwrap();
+    let open = |n| Msg::Sync(n, 0, Op::Open(1, [0; 16]));
+    let early = b.seal(a.db.own, &open(100)).unwrap();
+    let early2 = b.seal(a.db.own, &open(101)).unwrap();
+    let late = b.seal(a.db.own, &hello()).unwrap();
     a.udp(ms(11000), addr(3), &late);
     a.out.clear();
     let x: SocketAddr = ([10, 9, 9, 9], 7400).into();
-    // A late datagram from another address asks for SUMFULL...
+    // A late datagram from another address gets its ROOT...
     a.udp(ms(11001), x, &early);
     let out = sent(&mut a);
-    assert!(out.iter().any(|(_, b)| b[1] == 5));
+    assert!(out.iter().any(|(_, b)| b[1] == SYNC));
     assert!(out.iter().all(|(to, _)| *to == addr(3)));
-    // ...and one that finds the peer down gets SUM, both at its route.
+    // ...and one that finds the peer down as well, both at its route.
     a.net.peers.get_mut(&peer).unwrap().down = true;
     a.udp(ms(11002), x, &early2);
     let out = sent(&mut a);
-    assert!(out.iter().any(|(_, b)| b[1] == 4));
+    assert!(out.iter().any(|(_, b)| b[1] == SYNC));
     assert!(out.iter().all(|(to, _)| *to == addr(3)));
     assert_eq!(a.addr(peer), Some(addr(3)));
 }
@@ -1466,14 +1446,14 @@ fn a_roamed_peer_is_reached_first_at_its_new_address() {
     a.routes();
     assert_eq!(a.net.routes[&victim], vec![addr(5), addr(4)]);
     let y: SocketAddr = ([10, 9, 9, 4], 7400).into();
-    a.udp(ms(10100), y, &Msg::Sum(a.digest()).to(&a, victim));
+    a.udp(ms(10100), y, &hello().to(&a, victim));
     assert_eq!(a.net.routes[&victim], vec![y, addr(5), addr(4)]);
     assert_eq!(a.addr(victim), Some(y));
     a.routes();
     assert_eq!(a.net.routes[&victim][0], y);
 }
-/// Exchange datagrams like `pump`, without anti-entropy (SUM, SUMFULL,
-/// WANT): records arrive only by push.
+/// Exchange datagrams like `pump`, without sync frames: records arrive
+/// only by push.
 pub(crate) fn pump_pushes(a: &mut Node, b: &mut Node, t: u64) {
     for i in 0..20 {
         for reverse in [false, true] {
@@ -1484,7 +1464,7 @@ pub(crate) fn pump_pushes(a: &mut Node, b: &mut Node, t: u64) {
             };
             x.tick(ms(t + i * 20));
             for (_, bytes) in sent(x) {
-                if !matches!(bytes[1], 4..=6) {
+                if bytes[1] != crate::wire::SYNC {
                     y.udp(ms(t + i * 20), x.cfg.addrs[0], &bytes)
                 }
             }
@@ -1593,7 +1573,8 @@ fn no_datagram_rows_below_debug() {
 }
 /// Tick both nodes every 20 ms from `from` for `span` ms, the wall clock
 /// `step` seconds off; B takes and sends datagrams only when `alive`.
-/// Returns A's SUM rounds and the sequences of its own status records.
+/// Returns A's handshake series (distinct INIT nonces) and the sequences
+/// of its own status records.
 pub(crate) fn stepped(
     a: &mut Node,
     b: &mut Node,
@@ -1602,15 +1583,16 @@ pub(crate) fn stepped(
     step: i64,
     alive: bool,
 ) -> (usize, BTreeSet<u64>) {
-    let (mut sums, mut statuses) = (0, BTreeSet::new());
+    let (mut series, mut statuses) = (BTreeSet::new(), BTreeSet::new());
     for t in (from..from + span).step_by(20) {
         let now = wall(t, step);
         a.tick(now);
-        for cmd in std::mem::take(&mut a.out) {
-            match cmd {
-                Command::SendUdp(_, bytes) if alive => b.udp(now, a.cfg.addrs[0], &bytes),
-                Command::Log(row) if row["event"] == "sum" => sums += 1,
-                _ => {}
+        for (_, bytes) in sent(a) {
+            if bytes[1] == INIT {
+                series.insert(bytes[PREFIX..PREFIX + 16].to_vec());
+            }
+            if alive {
+                b.udp(now, a.cfg.addrs[0], &bytes)
             }
         }
         b.tick(now);
@@ -1621,7 +1603,7 @@ pub(crate) fn stepped(
         }
         statuses.insert(a.db.get(a.db.own, "_node").unwrap().seq);
     }
-    (sums, statuses)
+    (series.len(), statuses)
 }
 /// Monotonic `t` ms; the wall clock two hours later plus `step` seconds.
 pub(crate) fn wall(t: u64, step: i64) -> Now {
@@ -1631,7 +1613,7 @@ pub(crate) fn wall(t: u64, step: i64) -> Now {
     }
 }
 /// D-19: the wall clock stepped back one hour, then forward one day, moves
-/// no protocol timer: retries and SUM rounds keep their periods, and the
+/// no protocol timer: retries and handshake rounds keep their periods, and the
 /// status, with more than half of its lifetime left, is not published
 /// again. A forward step still expires records.
 #[test]
@@ -1660,11 +1642,12 @@ fn timers_ignore_wall_clock_steps() {
             Some(3600),
         )
         .unwrap();
-        let (sums, statuses) = stepped(&mut a, &mut b, t, 125_000, step, false);
+        let (series, statuses) = stepped(&mut a, &mut b, t, 125_000, step, false);
         t += 125_000;
         assert!(a.diag["retx"] >= retx + u64::from(RETRIES), "{step}");
         assert!(a.net.peers[&b.db.own].down, "{step}");
-        assert!(sums >= 3, "{step}: {sums} SUM rounds");
+        // The down member gets a series at once and one every minute.
+        assert!(series >= 2, "{step}: {series} series");
         assert_eq!(statuses.len(), 1, "{step}: {statuses:?}");
     }
 }
@@ -1727,14 +1710,14 @@ fn a_clock_below_the_floor_signs_and_expires_nothing() {
     // An incoming record refused as `future` raises no mark.
     let other = b.db.own;
     session(&mut a, other);
-    let r = signed(3, 5000, 4999, "y", b"v", floor + APP_TTL);
+    let r = signed(3, 5000, "y", b"v", floor + APP_TTL);
     a.udp(
         at(43000, 100),
         addr(3),
-        &Msg::Rec(1, 0, vec![r.raw.to_vec()]).to(&a, other),
+        &Msg::Rec(1, vec![r.raw.to_vec()]).to(&a, other),
     );
     assert_eq!(a.diag.get("drop.future"), Some(&1), "{:?}", a.diag);
-    assert!(a.db.mark(other) < 5000);
+    assert!(a.db.get(other, "y").is_none());
     // The clock passes the floor.
     let t = 50000;
     a.tick(at(t, floor));
@@ -1779,7 +1762,7 @@ fn the_floor_survives_a_restart_through_the_snapshot() {
     assert!(n.clock_behind(ms(15000)));
     assert!(!n.clock_behind(ms(20000)));
 }
-/// Without its seq file a node waits for the startup window, then
+/// Without its seq file a node waits for its first complete sync, then
 /// continues SEQ_GAP above every own sequence a peer returned, with no
 /// clone on either side.
 #[test]
@@ -1810,12 +1793,15 @@ fn a_lost_seq_file_continues_above_the_peers() {
         a.publish(ms(20000), own, "x", b"1", &[], true, None),
         Err(Reason::Quota)
     );
-    // The startup WANT brings the own records back from the peer.
+    // The first complete sync brings the own records back from the peer.
+    // B answered the earlier run within T/2, so the first OPEN is busy and
+    // the next round succeeds.
     let mut t = 20000;
-    while !a.repair.settled {
+    while a.lost {
         pump(&mut a, &mut b, t);
         t += 400;
-        assert!(t < 20000 + START_WAIT + 1000);
+        assert!(t < 20000 + PERIOD + 5000);
+        assert!(a.publish(ms(t), own, "x", b"1", &[], true, None).is_err());
     }
     assert!(a.db.get(own, "k4").is_some());
     assert_eq!(a.db.next, high + SEQ_GAP);
@@ -1837,9 +1823,9 @@ fn records_after_the_own_removal_are_not_taken() {
     m.nodes.remove(0);
     m.serial = 2;
     let removal = m.sign(&key(2)).unwrap();
-    let after = signed(3, 5000, 4999, "after", b"v", 10 + APP_TTL);
+    let after = signed(3, 5000, "after", b"v", 10 + APP_TTL);
     let list = vec![removal.clone(), after.raw.to_vec()];
-    a.udp(ms(10100), addr(3), &Msg::Rec(1, 0, list).to(&a, mallory));
+    a.udp(ms(10100), addr(3), &Msg::Rec(1, list).to(&a, mallory));
     a.tick(ms(10200));
     assert!(a.excluded());
     assert!(a.db.get(mallory, "after").is_none());
@@ -1848,8 +1834,6 @@ fn records_after_the_own_removal_are_not_taken() {
 /// Node 1 with members "mallory" (key 3) and "victim" (key 4).
 pub(crate) fn trio() -> (Node, Id, Id) {
     let (mut n, mallory, victim) = starting_trio();
-    n.start -= START_WAIT;
-    n.settle();
     n.out.clear();
     (n, mallory, victim)
 }
@@ -1891,11 +1875,10 @@ pub(crate) fn starting_trio() -> (Node, Id, Id) {
     }
     (n, m.nodes[1].id(), m.nodes[2].id())
 }
-pub(crate) fn signed(k: u8, seq: u64, prev: u64, path: &str, value: &[u8], expires: u64) -> Record {
+pub(crate) fn signed(k: u8, seq: u64, path: &str, value: &[u8], expires: u64) -> Record {
     Record::sign(
         &key(k),
         seq,
-        prev,
         Write {
             path,
             value,

@@ -1,19 +1,18 @@
 //! Portable state without transport state or private keys. The manifest
 //! lives in the trust file of the host, so a snapshot is read into a base
-//! built from it.
-use crate::{consts::*, db::Db, id::*, record::*};
+//! built from it. Kept expired records are saved as well: a restored base
+//! keeps them until expiry + TREE_MARGIN + CLOCK_SKEW.
+use crate::{consts::*, db::Db, record::*};
 use std::{
-    collections::BTreeMap,
     io::{self, Read, Write as Sink},
     sync::Arc,
 };
 
-const HEADER: &[u8] = b"RTSKSNAP\x01";
+const HEADER: &[u8] = b"RTSKSNAP\x02";
 
 /// Immutable view for a background writer. Only metadata is copied.
 pub struct Snapshot {
     wall: u64,
-    marks: BTreeMap<Id, u64>,
     records: Vec<(Arc<[u8]>, Option<u64>)>,
 }
 impl Snapshot {
@@ -25,11 +24,6 @@ impl Snapshot {
         };
         put(HEADER)?;
         put(&self.wall.to_be_bytes())?;
-        put(&(self.marks.len() as u32).to_be_bytes())?;
-        for (a, w) in &self.marks {
-            put(a)?;
-            put(&w.to_be_bytes())?;
-        }
         put(&(self.records.len() as u32).to_be_bytes())?;
         for (raw, shadow) in &self.records {
             put(&(raw.len() as u32).to_be_bytes())?;
@@ -93,7 +87,6 @@ impl Db {
         }
         Snapshot {
             wall: self.wall,
-            marks: self.marks.clone(),
             records,
         }
     }
@@ -120,30 +113,13 @@ impl Db {
             return Err(Reason::Format);
         }
         let wall = r.long()?;
-        let n = r.int()?;
-        if n > 258 {
-            return Err(Reason::Format);
-        }
-        let mut marks = std::collections::BTreeMap::new();
-        for _ in 0..n {
-            marks.insert(r.array()?, r.long()?);
-        }
         let count = r.int()?;
-        if count as usize > 250 * (QUOTA_TOPICS + RESERVE_TOPICS) {
+        // Kept expired records come on top of the quotas.
+        if count as usize > 250 * 2 * (QUOTA_TOPICS + QUOTA_TOMBSTONES + RESERVE_TOPICS) {
             return Err(Reason::Format);
         }
         let mut buf = vec![];
         d.wall = wall;
-        for (a, w) in marks {
-            if d.members.contains_key(&a)
-                || d.manifest
-                    .root_keys
-                    .iter()
-                    .any(|s| unhex(s).is_ok_and(|k| id(&k) == a))
-            {
-                d.marks.insert(a, w);
-            }
-        }
         for _ in 0..count {
             r.record(&mut buf)?;
             let record = Record::parse(&buf)?;
@@ -162,16 +138,10 @@ impl Db {
     }
     /// The next own sequence: above every own one held and at least the
     /// saved bound. Without a seq file (`bound` zero) the node continues
-    /// SEQ_GAP above the highest own sequence seen once its startup window
-    /// closes (`Node::settle`).
+    /// SEQ_GAP above the highest own sequence seen once its first sync
+    /// completes (`Node::settle`).
     pub fn initialize_seq(&mut self, bound: u64) {
-        let high = self
-            .index
-            .get(&self.own)
-            .and_then(|i| i.last_key_value())
-            .map_or(0, |(s, _)| *s)
-            .max(self.mark(self.own));
-        self.next = high.saturating_add(1).max(bound);
+        self.next = self.top().saturating_add(1).max(bound);
         self.bound = self.next;
     }
     pub fn reserve(&self) -> Check<u64> {

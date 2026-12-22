@@ -1,7 +1,11 @@
 //! Virtual time and a directed packet network around unmodified node cores.
 //! Events have deterministic insertion order. Bandwidth is shared across incoming links.
+//! A node can be made a malicious member (`adversary`): its own core with
+//! its messages tapped, rewritten and supplemented from a seed.
+mod adversary;
 mod queue;
 mod rng;
+pub use adversary::{ALL, Adversary, Behavior};
 
 use ed25519_dalek::SigningKey;
 use rng::SimRng;
@@ -96,6 +100,11 @@ struct Slot {
     cpu: Cpu,
     bps: u64,
     wire_us: u64,
+    /// The union of the filters of the node's MQTT sessions, reported at
+    /// each start as clients reconnect: `#` unless a test sets it.
+    subs: Vec<String>,
+    /// A malicious member: its core's messages are tapped.
+    adversary: Option<Adversary>,
 }
 pub enum Action {
     Load(usize, Vec<u8>),
@@ -149,6 +158,7 @@ pub fn manifest(n: usize) -> Manifest {
         network: "simulation".into(),
         root_keys: vec![hex(root().verifying_key().as_bytes())],
         serial: 1,
+        sync: None,
         nodes: (0..n)
             .map(|i| Member {
                 key: hex(key(i).verifying_key().as_bytes()),
@@ -190,6 +200,8 @@ impl Sim {
                     cpu: Cpu::default(),
                     bps: 0,
                     wire_us: 0,
+                    subs: vec!["#".into()],
+                    adversary: None,
                 })
                 .collect(),
             bad: vec![vec![false; n]; n],
@@ -279,7 +291,8 @@ impl Sim {
             debug: true,
             floor: 0,
         };
-        let node = Node::start(cfg, &s.disk, snapshot, s.bound, now).unwrap();
+        let mut node = Node::start(cfg, &s.disk, snapshot, s.bound, now).unwrap();
+        node.subscriptions(now, s.subs.clone());
         self.obs
             .manifests
             .entry((i, node.db.manifest.serial))
@@ -292,8 +305,22 @@ impl Sim {
         {
             self.obs.deliveries.entry((i, r.hash)).or_insert(self.now);
         }
+        if s.adversary.is_some() {
+            node.tap()
+        }
         s.node = Some(node);
         self.drain(i);
+    }
+    /// The MQTT clients of node i now subscribe to `filters`, each with a
+    /// member ID in hex, `+` or a lone `#` as the first level.
+    pub fn subscribe(&mut self, i: usize, filters: &[&str]) {
+        let t = self.time(i);
+        self.slots[i].subs = filters.iter().map(|f| f.to_string()).collect();
+        let subs = self.slots[i].subs.clone();
+        if let Some(n) = self.slots[i].node.as_mut() {
+            n.subscriptions(t, subs);
+            self.drain(i)
+        }
     }
     fn push(&mut self, at: Time, event: Event) {
         self.sequence += 1;
@@ -384,6 +411,18 @@ impl Sim {
         self.push(at, Event::Udp(src, j, to, b))
     }
     fn drain(&mut self, i: usize) {
+        loop {
+            self.commands(i);
+            if !self.tamper(i) {
+                break;
+            }
+        }
+        // As the product: the manifest is saved, the node stops.
+        if self.node(i).excluded() {
+            self.stop(i)
+        }
+    }
+    fn commands(&mut self, i: usize) {
         let t = self.time(i);
         loop {
             let s = &mut self.slots[i];
@@ -421,10 +460,6 @@ impl Sim {
                     }
                 }
             }
-        }
-        // As the product: the manifest is saved, the node stops.
-        if self.node(i).excluded() {
-            self.stop(i)
         }
     }
     pub fn publish(
@@ -474,7 +509,8 @@ impl Sim {
                     let t = self.time(i);
                     if let Some(n) = &mut self.slots[i].node {
                         n.tick(t);
-                        self.drain(i)
+                        self.drain(i);
+                        self.attack(i)
                     }
                 }
             } else {
@@ -504,12 +540,13 @@ impl Sim {
         }
         self.now = end;
     }
+    /// The hash trees of all running nodes are equal.
     pub fn converged(&self) -> bool {
         let mut iter = self
             .slots
             .iter()
             .filter_map(|s| s.node.as_ref())
-            .map(|n| &n.db.marks);
+            .map(|n| n.tree_root());
         let first = iter.next();
         iter.all(|m| Some(m) == first)
     }

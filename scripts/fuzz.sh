@@ -7,7 +7,7 @@
 #   the targets run about three times faster. Targets: record snapshot manifest mqtt ws
 #   datagram sync sub. A crash leaves its input in fuzz/artifacts/<target>/; replay
 #   it with `cargo +nightly fuzz run <target> <file>` in the repository root.
-#   Not part of check.sh.
+#   Not part of check.sh, which only checks that the targets compile.
 set -eu
 cd "$(git rev-parse --show-toplevel)"
 targets="record snapshot manifest mqtt ws datagram sync sub"

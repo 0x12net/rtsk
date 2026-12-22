@@ -48,6 +48,7 @@ pub struct Peer {
     variance: u64,
     grow: u64,
     cwnd: usize,
+    /// No datagram in flight is larger.
     mtu: usize,
     credit: usize,
     next: u32,
@@ -119,6 +120,15 @@ impl Peer {
     }
     pub fn pending(&self) -> usize {
         self.flight.len() + self.syncs.len() + self.queue.len()
+    }
+    #[cfg(test)]
+    pub(crate) fn first_in_flight(&self) -> u32 {
+        *self.flight.keys().next().unwrap()
+    }
+    /// SYNC frames queued or in flight.
+    pub(crate) fn syncing(&self) -> usize {
+        let flight = self.flight.values();
+        self.syncs.len() + flight.filter(|f| matches!(f.msg, Msg::Sync(..))).count()
     }
     /// Whether record `h` is queued or in flight.
     pub fn holds(&self, h: &Id) -> bool {
@@ -376,6 +386,15 @@ impl Peer {
                 out.push((f.msg.clone(), true));
             }
         }
+        out
+    }
+    /// [`Peer::poll`] while the route MTU is not known yet: new records go
+    /// at MTU_MIN and what is in flight stays as it is until the answer.
+    pub(crate) fn poll_unprobed(&mut self, now: u64) -> Vec<(Msg, bool)> {
+        let flight = self.mtu;
+        self.mtu = MTU_MIN;
+        let out = self.poll(now, MTU_MIN);
+        self.mtu = flight;
         out
     }
     pub fn poll(&mut self, now: u64, mtu: usize) -> Vec<(Msg, bool)> {

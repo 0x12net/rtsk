@@ -94,6 +94,10 @@ RUSTFLAGS="-C linker=rust-lld" cargo build --release --target aarch64-unknown-li
 
 Run `scripts/build.sh` on Linux x86-64 or `scripts/build.sh arm64` for the cross-build above. Both use Cargo.lock, print the compiler version and checksums and embed the Git revision in the node. A dirty worktree adds the suffix `-dirty`. Ordinary Cargo builds without RTSK_REVISION omit the revision. The scripts also embed the commit time as RTSK_BUILD_TIME, the earliest system clock the node accepts; ordinary Cargo builds have no such floor. To compare builds, use the same clean commit, Rust toolchain, target, paths and linker.
 
+### Upgrades
+
+Upgrade every node of the network at once. Nodes of different protocol versions drop each other's datagrams (`version` in the counters of `rtsk status`) and exchange nothing until all run the same one. There is no release yet, so builds of different commits may differ in the protocol without a new version number: run one commit everywhere. Stop each node, replace the binary, keep the data directory and start it again. Records written meanwhile reach the others by sync.
+
 ### Recovery and diagnostics
 
 A join writes the configuration last. If interrupted before that point, rerun the same command with the same invitation. The key and trust file must match exactly. Existing configurations are never overwritten: with one in place join checks that the key it names is the invite's, replaces data/trust.json from the invite whatever serial it held and changes nothing else; the node must be stopped. The destination filesystem must support hard links within a directory.

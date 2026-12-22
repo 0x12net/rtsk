@@ -65,7 +65,7 @@ class Spoof(unittest.TestCase):
 
     def rec(self, sender, records, counter=5, tag=None):
         body = b"".join(len(r).to_bytes(4, "big")+r for r in records)
-        return spoof.header(1, sender, tag or self.tag, counter)+bytes(8)+body+bytes(16)
+        return spoof.header(1, sender, tag or self.tag, counter)+bytes(4)+body+bytes(16)
 
     def test_header_and_records(self):
         record = bytes(range(120))

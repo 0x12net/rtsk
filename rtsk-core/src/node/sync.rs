@@ -174,6 +174,10 @@ impl Sync {
         self.rng ^= self.rng << 17;
         self.rng
     }
+    /// WANTs of `a` answered but not yet DONE.
+    pub(super) fn wanted(&self, a: Id) -> usize {
+        self.answers.get(&a).map_or(0, |x| x.dones.len())
+    }
 }
 /// Drop the hashes at the front that `p` no longer holds: what remains,
 /// if anything, starts with one still queued or in flight.
@@ -379,7 +383,12 @@ impl Node {
     }
     pub(super) fn sync_acked(&mut self, a: Id) {
         self.sync_heard(a);
-        self.sync_check(a)
+        // An ACK may make room for queries held back at SYNC_UNACKED.
+        if (self.sync.run.as_ref()).is_some_and(|r| r.peer == a && r.opened) {
+            self.pump()
+        } else {
+            self.sync_check(a)
+        }
     }
     /// An acknowledgement or a fresh numbered datagram of `a`: the partner
     /// is working, the query timeouts start again.
@@ -433,9 +442,11 @@ impl Node {
         }
     }
     /// Send queued queries up to SYNC_PARALLEL unanswered, at most
-    /// SYNC_QUERIES per sync.
+    /// SYNC_QUERIES per sync, while fewer than SYNC_UNACKED SYNC frames to
+    /// the partner wait for an ACK.
     fn pump(&mut self) {
         let (serial, hash) = (self.db.signed.seq, self.db.signed.hash);
+        let first = !self.sync.first;
         let Some(run) = self.sync.run.as_mut() else {
             return;
         };
@@ -443,6 +454,7 @@ impl Node {
         let p = self.net.peers.entry(peer).or_default();
         let mut over = false;
         while run.open.len() < SYNC_PARALLEL
+            && p.syncing() < SYNC_UNACKED
             && let Some(q) = run.todo.pop_front()
         {
             if run.queries >= SYNC_QUERIES {
@@ -451,7 +463,7 @@ impl Node {
             }
             run.queries += 1;
             let op = match &q {
-                Query::Open => Op::Open(serial, hash),
+                Query::Open => Op::Open(serial, hash, first),
                 Query::Desc(v, after) => Op::Desc(v.clone(), after.clone()),
                 Query::Want(v, whole) => Op::Want(v.clone(), *whole),
             };
@@ -545,15 +557,16 @@ impl Node {
         };
         let size = self.size(to);
         let manifest = (self.db.signed.seq, self.db.signed.hash);
-        if let Op::Open(serial, h) = op {
+        if let Op::Open(serial, h, first) = op {
             let equal = (serial, h) == manifest;
             let half = self.period() / 2;
-            let busy = equal
-                && self
-                    .sync
-                    .opened
-                    .get(&a)
-                    .is_some_and(|t| self.now < t + half);
+            let recent = (self.sync.opened.get(&a)).is_some_and(|t| self.now < t + half);
+            // A member past its first sync would send this node the
+            // records its own first sync is fetching from its partner.
+            // Until the session with that partner is there, nobody is.
+            let fetching = self.sync.run.as_ref().is_some_and(|r| r.opened);
+            let joining = !first && !self.sync.first && fetching;
+            let busy = equal && (recent || joining);
             self.sync.answers.remove(&a);
             if !busy {
                 self.sync.answers.insert(a, Answer::default());

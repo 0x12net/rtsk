@@ -222,7 +222,7 @@ fn busy_within_half_a_period() {
     let (mut a, mallory, _) = trio();
     calm(&mut a);
     let manifest = (a.db.signed.seq, a.db.signed.hash);
-    let open = |n, m: (u64, Id)| Msg::Sync(n, 0, Op::Open(m.0, m.1));
+    let open = |n, m: (u64, Id)| Msg::Sync(n, 0, Op::Open(m.0, m.1, false));
     // The busy flag of the ROOT answering query `n`, with everything
     // in flight acknowledged first.
     let busy = |a: &mut Node, n: u32| {
@@ -556,7 +556,7 @@ fn kept_expired_records() {
     a.udp(
         ms(102_000),
         addr(3),
-        &Msg::Sync(1, 0, Op::Open(a.db.signed.seq, a.db.signed.hash)).to(&a, own),
+        &Msg::Sync(1, 0, Op::Open(a.db.signed.seq, a.db.signed.hash, true)).to(&a, own),
     );
     assert!(a.sync.answers.contains_key(&own), "the OPEN made no sync");
     let want = Msg::Sync(2, 0, Op::Want(topic(&own, "short"), false));
@@ -887,7 +887,7 @@ fn the_manifest_goes_once_per_half_period() {
     a.route_mtu(ms(10000), addr(3), ROUTE);
     let mut manifests = 0;
     for t in [10000, 10100, 10200, 10000 + PERIOD / 2] {
-        liar.send(&mut a, t, |n| Msg::Sync(n, 0, Op::Open(0, [0; 16])));
+        liar.send(&mut a, t, |n| Msg::Sync(n, 0, Op::Open(0, [0; 16], false)));
         a.tick(ms(t + 1));
         let raw = a.db.signed.raw.clone();
         manifests += (sent(&mut a).iter())
@@ -946,7 +946,7 @@ fn sync_queries_fit_the_smallest_mtu() {
     assert_eq!(path.len(), 292);
     let v = topic(&[1; 16], &path);
     for op in [
-        Op::Open(1, [1; 16]),
+        Op::Open(1, [1; 16], false),
         Op::Desc(v.clone(), vec![b'a'; 64]),
         Op::Want(v, true),
         Op::Root(1, [1; 16], true),
@@ -968,15 +968,18 @@ fn sync_queries_fit_the_smallest_mtu() {
 fn a_lower_mtu_rebuilds_sync_replies() {
     for flat in [true, false] {
         for queued in [true, false] {
-            resized_sync(flat, queued, false);
+            resized_sync(flat, queued, false, false);
+            resized_sync(flat, queued, false, true);
         }
     }
 }
 #[test]
 fn a_late_original_of_a_rebuilt_reply_is_ignored() {
-    resized_sync(true, false, true);
+    resized_sync(true, false, true, false);
 }
-fn resized_sync(flat: bool, queued: bool, late: bool) {
+/// With `moved` the initiator is at a new address, whose first answer to
+/// the probe is the lower MTU.
+fn resized_sync(flat: bool, queued: bool, late: bool, moved: bool) {
     let (mut a, mut b) = pair();
     pump(&mut a, &mut b, 10000);
     calm(&mut a);
@@ -1017,7 +1020,20 @@ fn resized_sync(flat: bool, queued: bool, late: bool) {
         old = sent(&mut b).into_iter().find(|(_, d)| d.len() > MTU_MIN);
         assert!(old.is_some());
     }
-    b.route_mtu(ms(11022), addr(1), MTU_MIN);
+    let mut to = addr(1);
+    if moved {
+        to = ([10, 9, 9, 9], 7400).into();
+        b.at(ms(11021));
+        b.learn(x, to);
+        b.flush(x);
+        assert_eq!(probes(&b, to), 1);
+        b.out.clear();
+        // `a` still sends from the old address, which brings `b` back to
+        // it: the old route is as narrow by then.
+        b.route_mtu(ms(11021), addr(1), MTU_MIN);
+        assert!(sent(&mut b).is_empty());
+    }
+    b.route_mtu(ms(11022), to, MTU_MIN);
     for t in (11023..16000).step_by(20) {
         b.tick(ms(t));
         for (_, bytes) in sent(&mut b) {
@@ -1039,5 +1055,176 @@ fn resized_sync(flat: bool, queued: bool, late: bool) {
     }
     assert_eq!(ends(&a), ["complete"]);
     assert_eq!(tag(&a, y), session);
+    assert_eq!(hashes(&a), hashes(&b));
+}
+
+/// A member that never acknowledges makes the node keep at most
+/// SYNC_UNACKED SYNC frames for it: neither OPENs that start the sync over,
+/// DESCs and WANTs nor answers to this node's own queries grow the queue.
+#[test]
+fn a_member_that_never_acknowledges_is_bounded() {
+    let (mut a, mallory, _) = trio();
+    calm(&mut a);
+    let mut liar = Liar { id: mallory, n: 0 };
+    let kept = |a: &Node| a.net.peers[&mallory].syncing() + a.sync.wanted(mallory);
+    for i in 0..100u32 {
+        liar.send(&mut a, 10000, |n| {
+            Msg::Sync(n, 0, Op::Open(0, [0; 16], false))
+        });
+        for k in 0..5u8 {
+            let v = vec![vec![k + 1; 16], format!("t{i}").into_bytes()];
+            let desc = Op::Desc(v.clone(), vec![]);
+            liar.send(&mut a, 10000, |n| Msg::Sync(n, 0, desc));
+            liar.send(&mut a, 10000, |n| Msg::Sync(n, 0, Op::Want(v, true)));
+        }
+        assert!(kept(&a) <= SYNC_UNACKED, "{}", kept(&a));
+    }
+    assert_eq!(kept(&a), SYNC_UNACKED);
+    assert!(a.diag["drop.sync"] > 0);
+    // As initiator: every answer names invented children to ask about.
+    let (mut a, mallory, _) = trio();
+    calm(&mut a);
+    let mut liar = Liar { id: mallory, n: 0 };
+    a.begin(mallory);
+    let manifest = (a.db.signed.seq, a.db.signed.hash);
+    let mut answered = 0;
+    while let Some(run) = a.sync.run.as_ref()
+        && let Some((&q, (query, _))) = run.open.iter().next()
+    {
+        let op = match query {
+            Query::Open => Op::Root(manifest.0, manifest.1, false),
+            Query::Desc(..) => {
+                let authors = (1..=100u8).map(|i| (vec![i; 16], [i; 16])).collect();
+                Op::Node(false, None, authors)
+            }
+            Query::Want(..) => Op::Done,
+        };
+        liar.send(&mut a, 10000, |n| Msg::Sync(n, q, op));
+        answered += 1;
+        assert!(a.net.peers[&mallory].syncing() <= SYNC_UNACKED);
+        assert!(answered < 1000);
+    }
+    assert!(!a.sync.run.as_ref().unwrap().todo.is_empty());
+    // An ACK lets the sync go on.
+    a.flush(mallory);
+    liar.ack(&mut a, 10001);
+    assert!(!a.sync.run.as_ref().unwrap().open.is_empty());
+}
+/// Both roles at once: WANTs held open by records never acknowledged do not
+/// hold back the own sync, and the total stays within twice the limit.
+#[test]
+fn open_wants_and_own_queries_are_bounded_together() {
+    let (mut a, mallory, _) = trio();
+    calm(&mut a);
+    let own = a.db.own;
+    for i in 0..100 {
+        a.db.accept(version(1, 5000 + i, &format!("w{i}"), false), 11)
+            .unwrap();
+    }
+    let mut liar = Liar { id: mallory, n: 0 };
+    let manifest = (a.db.signed.seq, a.db.signed.hash);
+    liar.send(&mut a, 10000, |n| {
+        Msg::Sync(n, 0, Op::Open(manifest.0, manifest.1, true))
+    });
+    for i in 0..100 {
+        let v = topic(&own, &format!("w{i}"));
+        liar.send(&mut a, 10000, |n| Msg::Sync(n, 0, Op::Want(v, false)));
+    }
+    assert_eq!(a.sync.wanted(mallory), SYNC_UNACKED - 1);
+    a.begin(mallory);
+    for _ in 0..200 {
+        let run = a.sync.run.as_ref().unwrap();
+        let Some((&q, (query, _))) = run.open.iter().next() else {
+            break;
+        };
+        let op = match query {
+            Query::Open => Op::Root(manifest.0, manifest.1, false),
+            Query::Desc(..) => {
+                let authors = (100..=250u8).map(|i| (vec![i; 16], [i; 16])).collect();
+                Op::Node(false, None, authors)
+            }
+            Query::Want(..) => Op::Done,
+        };
+        liar.send(&mut a, 10000, |n| Msg::Sync(n, q, op));
+        let kept = a.net.peers[&mallory].syncing() + a.sync.wanted(mallory);
+        assert!(kept < 2 * SYNC_UNACKED, "{kept}");
+    }
+    assert_eq!(a.net.peers[&mallory].syncing(), SYNC_UNACKED);
+}
+/// A query dropped at the limit keeps its ID free: once ACKs make room its
+/// repeat is answered. A duplicate of a query taken before still gets its
+/// ACK at the limit.
+#[test]
+fn a_query_refused_at_the_limit_is_answered_later() {
+    let (mut a, mallory, _) = trio();
+    calm(&mut a);
+    let open = |n| Msg::Sync(n, 0, Op::Open(0, [0; 16], false));
+    let last = SYNC_UNACKED as u32 + 1;
+    for n in 1..last {
+        a.message(mallory, open(n)).unwrap();
+    }
+    a.net.peers.get_mut(&mallory).unwrap().ack(10000, 8, true);
+    assert_eq!(a.message(mallory, open(last)), Err(Reason::Sync));
+    assert_eq!(a.message(mallory, open(1)), Ok(()));
+    let p = a.net.peers.get_mut(&mallory).unwrap();
+    assert_eq!(p.ack(10000, 8, true), Some(Msg::Ack(vec![(1, 1)], 8)));
+    p.poll(10000, ROUTE);
+    p.acknowledged(10001, &[(1, 1)], 8);
+    assert_eq!(a.message(mallory, open(last)), Ok(()));
+    assert_eq!(a.net.peers[&mallory].syncing(), SYNC_UNACKED);
+}
+
+/// While the first sync of a node runs, a member past its own first sync
+/// gets a busy ROOT, also when the manifests were just made equal; one with
+/// another manifest is answered, and so is everyone once that sync is over.
+#[test]
+fn a_first_sync_refuses_settled_members() {
+    let (mut a, mallory, victim) = trio();
+    calm(&mut a);
+    let (serial, hash) = (a.db.signed.seq, a.db.signed.hash);
+    let mut n = 0;
+    let mut busy = |a: &mut Node, serial, first| {
+        n += 1;
+        a.sync.opened.clear();
+        a.message(mallory, Msg::Sync(n, 0, Op::Open(serial, hash, first)))
+            .unwrap();
+        !a.sync.answers.contains_key(&mallory)
+    };
+    // No first sync yet and none running.
+    assert!(!busy(&mut a, serial, false));
+    a.begin(victim);
+    // The session with the partner is not there yet.
+    a.sync.run.as_mut().unwrap().opened = false;
+    assert!(!busy(&mut a, serial, false));
+    a.sync.run.as_mut().unwrap().opened = true;
+    assert!(busy(&mut a, serial, false));
+    assert!(!busy(&mut a, serial, true));
+    assert!(!busy(&mut a, serial - 1, false));
+    assert!(busy(&mut a, serial, false));
+    // Later syncs refuse nobody.
+    a.end(End::Complete);
+    assert!(a.sync.first);
+    a.begin(victim);
+    assert!(!busy(&mut a, serial, false));
+}
+/// Two nodes in their first syncs with each other both complete.
+#[test]
+fn nodes_started_together_do_not_refuse_each_other() {
+    let (mut a, mut b) = pair();
+    linked(&mut a, &mut b);
+    calm(&mut a);
+    calm(&mut b);
+    let (x, y) = (a.db.own, b.db.own);
+    a.db.accept(version(1, 5000, "mine", false), 11).unwrap();
+    b.db.accept(version(3, 5000, "yours", false), 11).unwrap();
+    a.out.clear();
+    b.out.clear();
+    a.begin(y);
+    b.begin(x);
+    for t in (11000..13000).step_by(20) {
+        exchange(&mut a, &mut b, t);
+    }
+    assert_eq!(ends(&a), ["complete"]);
+    assert_eq!(ends(&b), ["complete"]);
     assert_eq!(hashes(&a), hashes(&b));
 }

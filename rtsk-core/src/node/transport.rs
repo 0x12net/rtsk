@@ -172,8 +172,9 @@ impl Node {
         self.at(now);
         if let Some(s) = self.net.sizes.get_mut(&to) {
             let mtu = mtu.clamp(MTU_MIN, MTU_MAX);
-            if s.replace(mtu).is_some_and(|old| mtu < old) {
-                // Poll active routes now to re-cut any oversized flight.
+            if s.replace(mtu).is_none_or(|old| mtu < old) {
+                // Poll active routes now to re-cut any oversized flight,
+                // also one sent to an earlier address of the member.
                 for a in self.peers() {
                     if self.addr(a) == Some(to) {
                         self.flush(a)
@@ -311,10 +312,15 @@ impl Node {
             return;
         }
         let ack = p.ack(self.now, self.input_free.min(INPUT_QUEUE) as u16, false);
-        let mut list = p.rebuild(self.now, mtu, |v, after| {
-            Self::describe(&self.db.tree, v, after, mtu)
-        });
-        list.extend(p.poll(self.now, mtu));
+        let list = if self.net.sizes.get(&to).is_some_and(|s| s.is_some()) {
+            let mut list = p.rebuild(self.now, mtu, |v, after| {
+                Self::describe(&self.db.tree, v, after, mtu)
+            });
+            list.extend(p.poll(self.now, mtu));
+            list
+        } else {
+            p.poll_unprobed(self.now)
+        };
         if p.down {
             self.down(a, Some(to));
             self.connect(a)

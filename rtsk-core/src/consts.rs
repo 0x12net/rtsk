@@ -52,6 +52,10 @@ pub const SYNC_RANDOM: u64 = 4;
 /// Unanswered queries of a sync, and queries per sync.
 pub const SYNC_PARALLEL: usize = 8;
 pub const SYNC_QUERIES: usize = 4096;
+/// SYNC frames to one member not acknowledged yet at which it is asked
+/// nothing more; it is answered nothing more once they and its WANTs that
+/// still wait for DONE are as many.
+pub const SYNC_UNACKED: usize = 64;
 /// Milliseconds a sync query waits for its answer.
 pub const SYNC_TIMEOUT: u64 = 15000;
 /// Milliseconds a node's first sync may run before it ends incomplete

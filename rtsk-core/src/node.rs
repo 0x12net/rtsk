@@ -486,6 +486,15 @@ impl Node {
         {
             return Err(Reason::Reassembly);
         }
+        // The same for a query of a member that leaves too many SYNC
+        // frames unacknowledged: its ACKs make room (D-28).
+        if let Msg::Sync(n, _, op) = &m
+            && op.query()
+            && p.fresh(*n)
+            && p.syncing() + self.sync.wanted(a) >= SYNC_UNACKED
+        {
+            return Err(Reason::Sync);
+        }
         let fresh = match m.number() {
             Some(n) => p.receive(n, self.now)?,
             None => true,

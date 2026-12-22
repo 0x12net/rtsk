@@ -69,7 +69,7 @@ def bodies(record, authors):
         # OPEN claiming the newest manifest, DESC of the root and WANT of a
         # whole author; ROOT busy, NODE listing every author, FLAT with a
         # maximal sequence, DONE.
-        (SYNC, sync(1, big + os.urandom(16))),
+        (SYNC, sync(1, big + os.urandom(16) + b"\0")),
         (SYNC, sync(2, vertex(b"") + bytes(1))),
         (SYNC, sync(3, vertex(author) + b"\1")),
         (SYNC, sync(4, big + os.urandom(16) + b"\1")),

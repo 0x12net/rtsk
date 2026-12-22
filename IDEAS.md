@@ -58,7 +58,7 @@ why, keep the entry so it is not proposed again).
 - decision: owner, 2026-12-20: superseded; a removed node gets no
   delivery and an excluded node stops (block 12.7).
 
-## IDEA-03 [ ] Less anti-entropy traffic at steady pilot load (2026-12-20)
+## IDEA-03 [-] Less anti-entropy traffic at steady pilot load (2026-12-20)
 - problem: with nothing missing, only in flight, repair still runs: in
   `cargo run --release -p rtsk-sim --example load` SUMFULL is about 19% of
   all bytes and each node sends about 30 WANT a minute (columns SUMFULL,
@@ -68,7 +68,10 @@ why, keep the entry so it is not proposed again).
   Repair.
 - cost / risk: small core change, no wire change; must not delay repair of
   real losses (C1, C3, C11).
-- decision:
+- decision: rejected, 2026-12-22: SUMFULL, WANT and DONE of that design are
+  gone since block 13. The same example now gives SYNC 26857 of 2015971
+  bytes a minute (1.3%) with every node subscribed to everything, and
+  58205 of 169931 with one subscriber per topic, about 32 B/s a node
 
 ## IDEA-04 [ ] Stand runs directory outside the checkout (2026-12-20)
 - problem: from a git worktree the control socket path
@@ -106,7 +109,7 @@ why, keep the entry so it is not proposed again).
 - cost / risk: changes enrollment and the invite format.
 - decision: owner, 2026-12-20: rejected; invites stay as they are.
 
-## IDEA-07 [ ] Upgrade policy before the first release (2026-12-20)
+## IDEA-07 [+] Upgrade policy before the first release (2026-12-20)
 - problem: a node refuses every datagram whose PROTO differs from its own
   (`Msg::parse`, rtsk-core/src/wire.rs), so a network upgrades only all
   at once; each wire change of v1 so far was made in place because there
@@ -118,7 +121,9 @@ why, keep the entry so it is not proposed again).
   devices is required; PROTOCOL.md UDP, README.md upgrade section.
 - cost / risk: a: none. b: two encoders and parsers per change, a version
   field in the handshake.
-- decision:
+- decision: a, by the owner, 2026-12-22: the whole network upgrades at once.
+  Before the first release wire changes are made in place and PROTO stays 1;
+  block 16 writes it into the docs
 
 ## IDEA-08 [-] Remove `_node` entirely (2026-12-20)
 - problem: after block 12 `_node` holds only addresses, version and manifest serial; routes already come from authenticated sources and manifest entries.
@@ -182,7 +187,7 @@ why, keep the entry so it is not proposed again).
 - cost / risk: a few lines; a write missed while the author was down still
   arrives by sync, as today
 
-## IDEA-15 [ ] One source of the base for a joining node (2026-12-22)
+## IDEA-15 [+] One source of the base for a joining node (2026-12-22)
 - problem: a node whose first sync is still running is also the partner
   of other members' syncs (its ring predecessor, random ones); each of
   those initiators sends it every record it lacks, the same records its
@@ -194,8 +199,9 @@ why, keep the entry so it is not proposed again).
   so a network started cold does not refuse itself)
 - cost / risk: a wire change in OPEN and a busy rule; risk of slower
   first syncs at a cold start of many nodes
+- decision: accepted by the owner, 2026-12-22: block 16
 
-## IDEA-16 [ ] No re-cut for an address whose MTU is not known yet (2026-12-22)
+## IDEA-16 [+] No re-cut for an address whose MTU is not known yet (2026-12-22)
 - problem: when a member moves to a new address, `Node::size` returns
   MTU_MIN (576) until the host's probe answers, `Peer::poll` takes that for
   an MTU drop, and every datagram in flight above 576 bytes is re-cut and
@@ -205,4 +211,4 @@ why, keep the entry so it is not proposed again).
   datagrams at MTU_MIN and leave the flight as it is; PROTOCOL.md Delivery
 - cost / risk: small, core only, no wire change; a flight that does not fit
   the new route waits for the probe's answer
-- decision:
+- decision: accepted by the owner, 2026-12-22: block 16

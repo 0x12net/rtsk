@@ -42,7 +42,9 @@ fn mac(key: &Key, b: &[u8]) -> [u8; MAC] {
 #[derive(Debug, PartialEq, Clone)]
 pub enum Op {
     /// Serial and record hash of the installed manifest.
-    Open(u64, Id),
+    /// Manifest serial and hash, and whether the initiator has not
+    /// completed its first sync yet.
+    Open(u64, Id, bool),
     /// A vertex and the segment after which its children are asked.
     Desc(Path, Vec<u8>),
     /// A vertex: its own record, or every record under it.
@@ -162,10 +164,11 @@ impl Msg {
             Sync(n, q, op) => {
                 fields!(n, q);
                 match op {
-                    Op::Open(s, h) => {
+                    Op::Open(s, h, first) => {
                         b.push(1);
                         fields!(s);
-                        b.extend(h)
+                        b.extend(h);
+                        b.push(*first as u8)
                     }
                     Op::Desc(v, after) => {
                         b.push(2);
@@ -327,7 +330,7 @@ impl Msg {
                     _ => Err(Reason::Format),
                 };
                 let op = match r.byte()? {
-                    1 => Op::Open(r.long()?, r.array()?),
+                    1 => Op::Open(r.long()?, r.array()?, flag(&mut r)?),
                     2 => {
                         let v = vertex(&mut r)?;
                         let k = r.byte()? as usize;
@@ -433,7 +436,7 @@ mod tests {
             Rec(1, vec![vec![0; RECORD_MIN]]),
             Frag(2, a, 17, 1, vec![1]),
             Ack(vec![(2, 1)], 3),
-            Sync(3, 0, Op::Open(5, a)),
+            Sync(3, 0, Op::Open(5, a, true)),
             Sync(4, 0, Op::Desc(vec![], a.to_vec())),
             Sync(
                 5,
@@ -493,8 +496,8 @@ mod tests {
         for msg in [Resp([1; 16], [2; 16]), Conf([1; 16], [2; 16])] {
             assert_eq!(msg.encode(a, T, 9, &K).len(), HANDSHAKE);
         }
-        let open = Sync(1, 0, Op::Open(1, a));
-        assert_eq!(open.encode(a, T, 9, &K).len(), SYNC_HEADER + 24);
+        let open = Sync(1, 0, Op::Open(1, a, false));
+        assert_eq!(open.encode(a, T, 9, &K).len(), SYNC_HEADER + 25);
     }
     #[test]
     fn any_flipped_bit_fails_the_mac() {
@@ -584,8 +587,8 @@ mod tests {
         let a = [7; 16];
         let v = |l: &[&[u8]]| l.iter().map(|x| x.to_vec()).collect::<Path>();
         let bad = [
-            Sync(0, 0, Op::Open(1, a)),
-            Sync(1, 1, Op::Open(1, a)),
+            Sync(0, 0, Op::Open(1, a, false)),
+            Sync(1, 1, Op::Open(1, a, false)),
             Sync(1, 0, Op::Done),
             Sync(1, 0, Op::Want(vec![], false)),
             Sync(1, 2, Op::Node(true, None, vec![])),

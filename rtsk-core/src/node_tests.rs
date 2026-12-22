@@ -1503,7 +1503,7 @@ fn replies_follow_the_route_not_the_source() {
     let (mut a, mut b) = pair();
     pump(&mut a, &mut b, 10000);
     let peer = b.db.own;
-    let open = |n| Msg::Sync(n, 0, Op::Open(1, [0; 16]));
+    let open = |n| Msg::Sync(n, 0, Op::Open(1, [0; 16], false));
     let early = b.seal(a.db.own, &open(100)).unwrap();
     let early2 = b.seal(a.db.own, &open(101)).unwrap();
     let late = b.seal(a.db.own, &hello()).unwrap();
@@ -2155,4 +2155,77 @@ fn many_records_cut_off_by_down_arrive_after_an_mtu_drop() {
         assert_eq!(r.value(), [7; 2000]);
     }
     assert_eq!(b.assembly_bytes(), 0);
+}
+/// Four records in flight to `b` when `a` learns a new address of it that
+/// was never probed. Returns both nodes, that address and the sizes of the
+/// datagrams in flight.
+fn moved_in_flight() -> (Node, Node, SocketAddr, Vec<usize>) {
+    let (mut a, mut b) = pair();
+    pump(&mut a, &mut b, 10000);
+    a.out.clear();
+    for i in 0..4 {
+        a.publish(
+            ms(11000),
+            a.db.own,
+            &format!("r{i}"),
+            &[7; 1000],
+            &[],
+            true,
+            None,
+        )
+        .unwrap();
+    }
+    let flight = sizes(&a, addr(3), REC);
+    assert_eq!(flight.len(), 4);
+    a.out.clear();
+    let new: SocketAddr = ([10, 9, 9, 9], 7400).into();
+    a.at(ms(11001));
+    a.learn(b.db.own, new);
+    (a, b, new, flight)
+}
+/// A member moved to an address whose MTU is not known yet: the flight is
+/// neither re-cut nor sent again before its retry, and a new record goes
+/// at MTU_MIN. An answer as large as the old route changes nothing.
+#[test]
+fn a_new_address_keeps_the_flight_until_probed() {
+    let (mut a, b, new, flight) = moved_in_flight();
+    a.flush(b.db.own);
+    assert_eq!(probes(&a, new), 1);
+    assert!(sizes(&a, new, REC).is_empty() && sizes(&a, new, FRAG).is_empty());
+    // Room for one more record.
+    let p = a.net.peers.get_mut(&b.db.own).unwrap();
+    p.acknowledged(11002, &[(p.first_in_flight(), 1)], 8);
+    a.publish(ms(11002), a.db.own, "late", &[7; 1000], &[], true, None)
+        .unwrap();
+    let frag = sizes(&a, new, FRAG);
+    assert!(!frag.is_empty() && frag.iter().all(|n| *n <= MTU_MIN));
+    a.out.clear();
+    a.route_mtu(ms(11003), new, ROUTE);
+    assert!(sizes(&a, new, REC).is_empty());
+    // The retries go whole.
+    a.tick(ms(15000));
+    assert_eq!(sizes(&a, new, REC), flight[1..]);
+}
+/// The answer for the new address re-cuts at once what does not fit it.
+#[test]
+fn the_answer_for_a_new_address_recuts_at_once() {
+    let (mut a, mut b, new, _) = moved_in_flight();
+    a.flush(b.db.own);
+    a.out.clear();
+    a.route_mtu(ms(11002), new, 700);
+    // One-byte fillers for the four IDs.
+    let frag = sizes(&a, new, FRAG);
+    let least = frag.iter().min().unwrap();
+    assert_eq!(frag.iter().filter(|n| *n == least).count(), 4);
+    for i in 0..5 {
+        for (_, d) in sent(&mut a) {
+            assert!(d.len() <= 700);
+            b.udp(ms(11003 + i * 400), addr(1), &d);
+        }
+        pump_pushes(&mut a, &mut b, 11003 + i * 400);
+    }
+    for i in 0..4 {
+        let r = b.db.get(a.db.own, &format!("r{i}")).expect("arrived");
+        assert_eq!(r.value(), [7; 1000]);
+    }
 }

@@ -433,7 +433,7 @@ impl Sim {
         if adv.has(Behavior::Flood) && adv.rng.chance(0.01) {
             adv.note("Flood");
             let ops: Vec<Op> = match adv.rng.range(0, 3) {
-                0 => (0..10).map(|_| Op::Open(1, [0; 16])).collect(),
+                0 => (0..10).map(|_| Op::Open(1, [0; 16], false)).collect(),
                 1 => vec![Op::Desc(vec![], vec![]); 20],
                 2 => (0..30)
                     .map(|_| Op::Desc(vec![adv.segment(), adv.segment()], vec![]))

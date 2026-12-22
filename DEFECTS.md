@@ -26,10 +26,10 @@ Format:
 - expected / actual: the down catch-up delivers it / the fragments are acknowledged, the rest is never sent, and the record arrives only by sync
 - fix: task 15.4, a_record_cut_off_by_down_arrives_by_push and lost_contact_keeps_the_lowest_recut_push
 
-## D-28 [ ] core: the responder's queue of SYNC replies has no bound
+## D-28 [x] core: the responder's queue of SYNC replies has no bound
 - found: 2026-12-22, review of task 15.3 (from the code, no test yet; older than block 15) | repro: a malicious member never acknowledges and repeats OPEN with a manifest serial or hash unlike ours, which resets `Answer` and its SYNC_QUERIES count, with up to SYNC_QUERIES DESCs after each; `rtsk-core/src/node/sync.rs` `answer` queues every reply in `Peer::syncs`, and `Peer::lose` keeps them
 - expected / actual: the replies waiting for one member are bounded / they grow without limit while its datagrams keep restoring contact, each with its vertex and `after` since 15.3
-- fix:
+- fix: task 16.1, a_member_that_never_acknowledges_is_bounded and a_query_refused_at_the_limit_is_answered_later
 
 ## D-27 [x] core: a fragment refused for lack of an assembly slot is acknowledged and never sent again
 - found: 2026-12-22, review of task 14.4 (from the code, no test yet; older than block 14) | repro: one sender has REASSEMBLY_PER_PEER (4) incomplete assemblies at the receiver and sends a FRAG of a fifth record; `rtsk-core/src/node.rs` `message` calls `Peer::receive`, which puts the ID into the ACK set, before `data` refuses the fragment as `reassembly`

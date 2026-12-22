@@ -174,7 +174,8 @@ fn datagrams() -> Vec<Vec<u8>> {
         Msg::Frag(5, h, len, 2000, big.raw[2000..].to_vec()),
         Msg::Ack(vec![(1, 2), (5, 1)], 3),
         // Queries carry query 0, replies the msg_id they answer.
-        Msg::Sync(6, 0, Op::Open(1, [9; 16])),
+        Msg::Sync(6, 0, Op::Open(1, [9; 16], false)),
+        Msg::Sync(14, 0, Op::Open(1, [9; 16], true)),
         Msg::Sync(7, 0, Op::Desc(vec![], vec![])),
         Msg::Sync(8, 0, Op::Desc(vec![peer().to_vec()], vec![])),
         Msg::Sync(9, 0, Op::Want(vec![peer().to_vec(), b"a".to_vec()], true)),
@@ -220,7 +221,8 @@ fn datagrams() -> Vec<Vec<u8>> {
 /// The `sync` target: chunks of length and the frame after its msg_id.
 fn syncs() -> Vec<Vec<u8>> {
     let ops = [
-        Op::Open(1, [9; 16]),
+        Op::Open(1, [9; 16], false),
+        Op::Open(1, [9; 16], true),
         Op::Desc(vec![], vec![]),
         Op::Desc(vec![peer().to_vec()], vec![]),
         Op::Want(vec![peer().to_vec(), b"a".to_vec()], true),

@@ -1,6 +1,6 @@
 # Linux acceptance stand
 
-Build both executables with `cargo build --release --workspace`. Run from the repository root with Python 3.12+, iproute2, nft, unshare, user namespaces and cgroup v2 (cpu delegated). Tests generate real node credentials in private ignored directories under stand/runs. Keep them local and remove after use. Each invocation creates a new directory.
+Build both executables with `cargo build --release --workspace`. Run from the repository root with Python 3.12+, iproute2, nft, unshare, user namespaces and cgroup v2 (cpu delegated). Tests generate real node credentials in private ignored directories under stand/runs. Keep them local and remove after use. Each invocation creates a new directory. STAND_RUNS names another place for them: from a git worktree the control socket paths under stand/runs exceed the limit of Linux (107 bytes), and a scenario stops with a message before it starts anything. Use a short private directory, for example `STAND_RUNS=~/.cache/rtsk-runs`.
 
 ```sh
 python3 stand/scenario_test.py

@@ -51,7 +51,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-RUNS = os.path.join(HERE, 'runs')
+RUNS = os.path.abspath(os.environ.get('STAND_RUNS') or os.path.join(HERE, 'runs'))
 DEFAULT_NODE_CMD = ('python3 -u {here}/stub_node.py --id {i} --bind {ip} '
                     '--nodes {run}/nodes.json --data {data}')
 NAT_LAN_NODE = '192.168.1.2'
@@ -1231,7 +1231,7 @@ def main():
         argv = argv[1:]
     p = argparse.ArgumentParser(prog='stand.py', description='The rtsk stand in network '
                                 'namespaces (V2). Details in stand/README.md.')
-    p.add_argument('--run', help='run directory (default $STAND_RUN or stand/runs/current)')
+    p.add_argument('--run', help='run directory (default $STAND_RUN or current in $STAND_RUNS or stand/runs)')
     sub = p.add_subparsers(dest='cmd', required=True)
 
     u = sub.add_parser('up', help='bring the stand up')

@@ -16,6 +16,8 @@ import subprocess
 import sys
 import time
 
+from stand import RUNS
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 STAND = [sys.executable, os.path.join(HERE, 'stand.py')]
 HIST_STEP_MS = 0.25
@@ -169,7 +171,7 @@ def main():
     global RUN, N, W
     p = argparse.ArgumentParser()
     p.add_argument('--n', type=int, default=20)
-    p.add_argument('--run', default=os.path.join(HERE, 'runs', 'selftest-'
+    p.add_argument('--run', default=os.path.join(RUNS, 'selftest-'
                                                  + time.strftime('%Y%m%d-%H%M%S')))
     p.add_argument('--window', type=float, default=20, help='netem measurement window, s')
     a = p.parse_args()

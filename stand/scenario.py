@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from stand import sock_path
+from stand import RUNS, sock_path
 
 HERE = Path(__file__).resolve().parent
 STAND = HERE/"stand.py"
@@ -83,6 +83,15 @@ def conf(i):
 def launch(i):
     info = ctl("exec",i,"--bg","--charge","--",BIN,"run","--config",conf(i))
     jobs[i] = info.split()[1]
+
+
+def too_long(runs):
+    """Why nodes could not start with run directories in `runs`, or None:
+    Linux takes at most 107 bytes for the path of a control socket."""
+    path=Path(runs)/"tmp12345678"/"broker-30"/"data"/"control.sock"
+    if len(os.fsencode(path))>107:
+        return f"{runs} is too long for control sockets, set STAND_RUNS to a shorter directory"
+    return None
 
 
 def ready(i):
@@ -615,8 +624,10 @@ if __name__=="__main__":
     if not 1<=args.samples<=255:
         p.error("--samples must be 1..255 to stay within topic quota")
     os.umask(0o077)
-    (HERE/"runs").mkdir(exist_ok=True)
-    run=Path(tempfile.mkdtemp(dir=HERE/"runs"))
+    if problem:=too_long(RUNS):
+        p.error(problem)
+    Path(RUNS).mkdir(parents=True,exist_ok=True)
+    run=Path(tempfile.mkdtemp(dir=RUNS))
     print("run",run,flush=True)
     os.environ["STAND_RUN"]=str(run)
     jobs,logs,endpoints,ids={},{},{},{}

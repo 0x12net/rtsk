@@ -73,14 +73,14 @@ why, keep the entry so it is not proposed again).
   bytes a minute (1.3%) with every node subscribed to everything, and
   58205 of 169931 with one subscriber per topic, about 32 B/s a node
 
-## IDEA-04 [ ] Stand runs directory outside the checkout (2026-12-20)
+## IDEA-04 [+] Stand runs directory outside the checkout (2026-12-20)
 - problem: from a git worktree the control socket path
   `stand/runs/tmpX/broker-N/data/control.sock` exceeds the 108-byte
   sun_path limit and rtsk refuses to start (task 11.5).
 - idea: an environment variable for the stand's runs directory, or a
   shorter run layout; stand/README.md.
 - cost / risk: small, stand only.
-- decision:
+- decision: accepted by the owner, 2026-12-23: block 18, STAND_RUNS
 
 ## IDEA-05 [+] Freshness challenge for peers without saved replay state (2026-12-20)
 - problem: a node with no saved epoch and counter for a member (lost data

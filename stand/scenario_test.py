@@ -58,6 +58,14 @@ class Delivery(unittest.TestCase):
                 scenario.converged([1,2],1)
 
 
+class Runs(unittest.TestCase):
+    def test_a_runs_directory_too_long_for_sockets(self):
+        # 107 bytes with the NUL that ends it fill sun_path.
+        rest = len("/tmp12345678/broker-30/data/control.sock")
+        self.assertIsNone(scenario.too_long("/"+"r"*(106-rest)))
+        self.assertIn("STAND_RUNS", scenario.too_long("/"+"r"*(107-rest)))
+
+
 class Spoof(unittest.TestCase):
     a, b, c = bytes([1])*16, bytes([2])*16, bytes([3])*16
 
